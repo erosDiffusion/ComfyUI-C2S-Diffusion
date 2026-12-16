@@ -199,10 +199,13 @@ def sample_c2s(
     if num_steps <= 0:
         return x
 
-    # Check if KSamplerX0Inpaint / denoise_mask is active (e.g. I2V pixel-locked mask)
+    # Check if KSamplerX0Inpaint / denoise_mask is active (e.g. I2V pixel-locked mask).
+    # NOTE: comfy.samplers.KSAMPLER.sample always injects the "denoise_mask" key
+    # (comfy/samplers.py:995), even when the value is None — so test the VALUE,
+    # not the key presence, or coarse would be disabled on every run.
     has_denoise_mask = (
         getattr(model, "denoise_mask", None) is not None
-        or "denoise_mask" in extra_args
+        or extra_args.get("denoise_mask") is not None
     )
     allow_coarse = config.enable_coarse and (is_video or is_image) and not has_denoise_mask
 
