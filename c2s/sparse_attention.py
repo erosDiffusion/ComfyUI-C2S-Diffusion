@@ -544,7 +544,7 @@ def make_c2s_attention_override(
         t_tok, h_tok, w_tok, n_cond = grid
         cond_pos = config.cond_token_position
         if cond_pos == "auto":
-            cond_pos = "prefix"  # H3 PackedLayout: text/refs/audio first, video LAST
+            cond_pos = "suffix" if is_h3 else "prefix"
 
         if full_latent_shape is not None and len(full_latent_shape) == len(latent_shape):
             is_vid = len(latent_shape) == 5

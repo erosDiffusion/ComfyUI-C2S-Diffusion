@@ -38,13 +38,11 @@ SPECTRUM_PRESETS: Dict[str, Dict[str, float]] = {
         "beta_tm": 1.13,
     },
     "Video (MiniMax H3 / FastH3)": {
-        # Measured on FastH3 OmniRef production latents (patch-token domain fit,
-        # 2026-12-16): spatial follows the paper's power law; temporal spectrum is
-        # near-WHITE (beta_tm~0.06) -> temporal coarse stays off by construction.
-        "A_sp": 48.016,
-        "beta_sp": 2.421,
-        "A_tm": 1.111,
-        "beta_tm": 0.059,
+        # Initialized from video latent power-law prior; can be refined via C2S Fit Power Spectrum
+        "A_sp": 1392.95,
+        "beta_sp": 2.50,
+        "A_tm": 9.96,
+        "beta_tm": 1.13,
     },
     "World-Action (LingBot-VA)": {
         "A_sp": 11.01,
@@ -62,7 +60,7 @@ MODEL_PRESETS: Dict[str, Dict[str, object]] = {
         "min_spatial_scale": 0.5,
         "min_temporal_scale": 1.0,   # Keep T locked for 17k+5 grid, audio sync, and I2V keyframes
         "spatial_align": 2,          # 16x VAE * 2x2 patch = 32px pixel multiple
-        "cond_token_position": "prefix",
+        "cond_token_position": "suffix",
         "is_minimax_h3": True,
     },
     "FastH3 OmniRef 8-Step": {
@@ -72,7 +70,7 @@ MODEL_PRESETS: Dict[str, Dict[str, object]] = {
         "min_spatial_scale": 0.5,
         "min_temporal_scale": 1.0,
         "spatial_align": 2,
-        "cond_token_position": "prefix",
+        "cond_token_position": "suffix",
         "is_minimax_h3": True,
     },
     "MiniMax H3 Base (768p / 1MP)": {
@@ -82,7 +80,7 @@ MODEL_PRESETS: Dict[str, Dict[str, object]] = {
         "min_spatial_scale": 0.5,
         "min_temporal_scale": 1.0,
         "spatial_align": 2,
-        "cond_token_position": "prefix",
+        "cond_token_position": "suffix",
         "is_minimax_h3": True,
     },
     "FLUX 3 / FLUX Base (4K)": {
@@ -200,11 +198,9 @@ class C2SConfig:
     patch_size_tm: int = 0
 
     # Conditioning token position in packed joint self-attention:
-    #   "prefix" -> [text/ref/keyframe/audio cond tokens..., video tokens] — this is
-    #              the MiniMax H3 / FastH3 PackedLayout ("target video, always last",
-    #              comfy/ldm/minimax/model.py) and also FLUX / SD3.
-    #   "suffix" -> [vis_tokens, cond_tokens...] (unusual layouts)
-    #   "auto"   -> "prefix"
+    #   "prefix" -> [cond_tokens, vis_tokens] (FLUX, SD3)
+    #   "suffix" -> [vis_tokens, audio/text/ref_tokens] (MiniMax H3 / FastH3)
+    #   "auto"   -> "suffix" if is_minimax_h3 else "prefix"
     cond_token_position: str = "auto"
 
     # MiniMax H3 / FastH3 specific handling
@@ -435,14 +431,9 @@ def compute_sparse_window(
 
     min_h_tok = max(1, int(math.ceil(full_h_tok * config.min_spatial_scale)))
     min_w_tok = max(1, int(math.ceil(full_w_tok * config.min_spatial_scale)))
-    # Temporal window floor follows min_temporal_scale: with the H3 presets'
-    # min_temporal_scale=1.0 (temporal grid locked for audio sync), temporal
-    # attention stays fully dense; only allow smaller floors when temporal
-    # coarse was explicitly enabled.
-    floor_scale = config.min_temporal_scale if config.min_temporal_scale >= 1.0 else min(
-        config.min_temporal_scale, 0.5 if config.is_minimax_h3 else 1.0
+    min_t_tok = 1 if full_t_tok <= 1 else max(
+        1, int(math.ceil(full_t_tok * min(config.min_temporal_scale, 0.5 if config.is_minimax_h3 else 1.0)))
     )
-    min_t_tok = 1 if full_t_tok <= 1 else max(1, int(math.ceil(full_t_tok * floor_scale)))
 
     if cur_t_tok <= 1:
         min_sp_for_1d = max(1, int(math.ceil((min_h_tok * min_w_tok) / max(1, g_sp))))
