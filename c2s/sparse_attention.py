@@ -1,19 +1,24 @@
 """
-Coarse-to-Sparse (C2S) Diffusion — Spatiotemporal Sparse Attention Override.
+Coarse-to-Sparse (C2S) Diffusion — Spatiotemporal Sparse Attention Override (v7).
 
 Implements Sec. 4.2 & Sec. B.3 of arXiv:2612.10446 with full MiniMax H3 / FastH3 support:
   - 2D Images: Alternating row-major / column-major 1D sliding-window FlashAttention
     (with chunked SDPA fallback).
-  - 3D Videos: 3D neighborhood attention (NATTEN `na3d` with optional `return_lse=True`
-    probe for NATTEN >= 0.20, falling back cleanly to chunked 3D SDPA).
-  - Prefix conditioning layout (`[text, keyframes, refs, audio, video-last]` for H3,
-    `[text, image]` for FLUX/SD3), plus optional suffix mode, merged via exact
-    online-softmax log-sum-exp (LSE).
+  - 3D Videos:
+      1. NATTEN `na3d` (with `return_lse=True` probe for NATTEN >= 0.20)
+      2. Spatially-tiled PyTorch `flex_attention` (`BlockMask.from_kv_blocks`) on CUDA
+         (fast fused Triton FlashAttention with exact 3D local window + 100% dense cond,
+          requiring zero external packages on PyTorch >= 2.5)
+      3. Chunked 3D SDPA fallback (CPU / FP32 / tiny sequences)
+  - Direct MiniMax H3 `PackedLayout` consumption (`transformer_options["minimax_h3_layout"]`)
+    for exact `(t_tok, h_tok, w_tok, n_cond)` extraction without heuristic guessing.
   - Live telemetry reporting of the exact backend & window used at every step.
 """
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from contextlib import nullcontext
 import inspect
 import math
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -47,17 +52,232 @@ except Exception:
     HAS_NATTEN_3D = False
     HAS_NATTEN_3D_LSE = False
 
+try:
+    from torch.nn.attention.flex_attention import BlockMask as _FlexBlockMask
+    from torch.nn.attention.flex_attention import flex_attention as _flex_attention_eager
+    HAS_FLEX_ATTN = True
+except Exception:
+    _FlexBlockMask = None
+    _flex_attention_eager = None
+    HAS_FLEX_ATTN = False
+
+try:
+    import comfy_kitchen as _comfy_kitchen
+    HAS_SPARK_ATTN = hasattr(_comfy_kitchen, "sol_attn") and hasattr(_comfy_kitchen, "sol_attn_is_available")
+except Exception:
+    _comfy_kitchen = None
+    HAS_SPARK_ATTN = False
+
+try:
+    import comfy.model_prefetch as _comfy_model_prefetch
+except Exception:
+    _comfy_model_prefetch = None
+
+
+_FLEX_BLOCK_SIZE = 128
+_FLEX_PLAN_CACHE: "OrderedDict[Tuple[Any, ...], Dict[str, Any]]" = OrderedDict()
+_FLEX_PLAN_CACHE_MAX = 6
+_COMPILED_FLEX_ATTN: Optional[Callable] = None
+_FLEX_COMPILE_FAILED = False
+
+
+def _pause_malloc_graph():
+    if _comfy_model_prefetch is not None and hasattr(_comfy_model_prefetch, "pause_malloc_graph"):
+        return _comfy_model_prefetch.pause_malloc_graph()
+    return nullcontext()
+
+
+def _get_compiled_flex_attention() -> Optional[Callable]:
+    global _COMPILED_FLEX_ATTN, _FLEX_COMPILE_FAILED
+    if not HAS_FLEX_ATTN or _FLEX_COMPILE_FAILED:
+        return None
+    if _COMPILED_FLEX_ATTN is None:
+        try:
+            _COMPILED_FLEX_ATTN = torch.compile(_flex_attention_eager, dynamic=True)
+        except Exception:
+            _FLEX_COMPILE_FAILED = True
+            return None
+    return _COMPILED_FLEX_ATTN
+
+
+def _make_flex_3d_mask_mod(
+    coords: torch.Tensor,
+    params: torch.Tensor,
+):
+    """
+    Module-level mask_mod factory reading `(n_cond, rt, rs)` from a 3-element
+    device tensor `params` and `(t, h, w)` from `[pad_len, 3]` tensor `coords`
+    so `torch.compile(flex_attention, dynamic=True)` compiles once and reuses
+    the exact same Triton kernel across different window sizes and resolutions.
+    """
+    def _mask_mod(b, h, q_idx, kv_i):
+        n_cond_t = params[0]
+        rt_t = params[1]
+        rs_t = params[2]
+        q_c = q_idx < n_cond_t
+        k_c = kv_i < n_cond_t
+        local = (
+            ((coords[q_idx, 0] - coords[kv_i, 0]).abs() <= rt_t)
+            & ((coords[q_idx, 1] - coords[kv_i, 1]).abs() <= rs_t)
+            & ((coords[q_idx, 2] - coords[kv_i, 2]).abs() <= rs_t)
+        )
+        return q_c | k_c | local
+
+    return _mask_mod
+
+
+def _get_or_build_flex_3d_plan(
+    t_tok: int,
+    h_tok: int,
+    w_tok: int,
+    n_cond: int,
+    win_tm: int,
+    win_sp: int,
+    cond_pos: str,
+    device: torch.device,
+) -> Dict[str, Any]:
+    """
+    Build (or retrieve cached) spatially-tiled 3D neighborhood BlockMask plan for
+    PyTorch `flex_attention`.
+
+    Reordering video tokens into 4x4 spatial tiles makes local 3D windows tightly
+    clustered in 128-token blocks, turning C2S window sparsity directly into
+    skipped FlashAttention blocks while keeping all conditioning tokens 100% dense.
+    """
+    key = (t_tok, h_tok, w_tok, n_cond, win_tm, win_sp, cond_pos, str(device))
+    cached = _FLEX_PLAN_CACHE.get(key)
+    if cached is not None:
+        _FLEX_PLAN_CACHE.move_to_end(key)
+        return cached
+
+    with _pause_malloc_graph():
+        n_vis = t_tok * h_tok * w_tok
+        L = n_cond + n_vis
+        rt = t_tok if win_tm >= t_tok else (win_tm // 2)
+        rs = max(h_tok, w_tok) if win_sp >= max(h_tok, w_tok) else (win_sp // 2)
+
+        th, tw = 4, 4
+        vis_coords = torch.arange(n_vis, device=device)
+        hw = h_tok * w_tok
+        vt = vis_coords // hw
+        vr = vis_coords % hw
+        vh = vr // w_tok
+        vw = vr % w_tok
+
+        tt = max(1, min(t_tok, 4)) if win_tm < t_tok else t_tok
+        n_w_tiles = (w_tok + tw - 1) // tw
+        n_t_tiles = (t_tok + tt - 1) // tt
+        sort_key = ((vh // th) * n_w_tiles + (vw // tw)) * n_t_tiles + (vt // tt)
+        vis_order = torch.argsort(sort_key, stable=True)
+
+        if n_cond > 0:
+            if cond_pos == "suffix":
+                cond_src = torch.arange(n_vis, L, device=device)
+                vis_src = vis_order
+            else:
+                cond_src = torch.arange(0, n_cond, device=device)
+                vis_src = vis_order + n_cond
+            perm = torch.cat([cond_src, vis_src], dim=0)
+        else:
+            perm = vis_order
+
+        inv_perm = torch.empty_like(perm)
+        inv_perm[perm] = torch.arange(L, device=device)
+
+        n_blocks = (L + _FLEX_BLOCK_SIZE - 1) // _FLEX_BLOCK_SIZE
+        pad_len = n_blocks * _FLEX_BLOCK_SIZE
+        pt = torch.zeros(pad_len, dtype=torch.int32, device=device)
+        ph = torch.zeros(pad_len, dtype=torch.int32, device=device)
+        pw = torch.zeros(pad_len, dtype=torch.int32, device=device)
+        pt[n_cond:L] = vt[vis_order].to(torch.int32)
+        ph[n_cond:L] = vh[vis_order].to(torch.int32)
+        pw[n_cond:L] = vw[vis_order].to(torch.int32)
+
+        idx = torch.arange(pad_len, device=device)
+        is_cond = idx < n_cond
+        valid = idx < L
+        has_cond = (is_cond & valid).view(n_blocks, _FLEX_BLOCK_SIZE).any(dim=1)
+        vis_m = ((~is_cond) & valid).view(n_blocks, _FLEX_BLOCK_SIZE)
+
+        inf_val = 10**6
+        bt = pt.view(n_blocks, _FLEX_BLOCK_SIZE)
+        bh = ph.view(n_blocks, _FLEX_BLOCK_SIZE)
+        bw = pw.view(n_blocks, _FLEX_BLOCK_SIZE)
+
+        t_min = torch.where(vis_m, bt, inf_val).amin(dim=1)
+        t_max = torch.where(vis_m, bt, -inf_val).amax(dim=1)
+        h_min = torch.where(vis_m, bh, inf_val).amin(dim=1)
+        h_max = torch.where(vis_m, bh, -inf_val).amax(dim=1)
+        w_min = torch.where(vis_m, bw, inf_val).amin(dim=1)
+        w_max = torch.where(vis_m, bw, -inf_val).amax(dim=1)
+
+        t_ok = (t_min[:, None] <= t_max[None, :] + rt) & (t_max[:, None] + rt >= t_min[None, :])
+        h_ok = (h_min[:, None] <= h_max[None, :] + rs) & (h_max[:, None] + rs >= h_min[None, :])
+        w_ok = (w_min[:, None] <= w_max[None, :] + rs) & (w_max[:, None] + rs >= w_min[None, :])
+        active = has_cond[:, None] | has_cond[None, :] | (t_ok & h_ok & w_ok)
+
+        t_full = (t_max[:, None] - t_min[None, :] <= rt) & (t_max[None, :] - t_min[:, None] <= rt)
+        h_full = (h_max[:, None] - h_min[None, :] <= rs) & (h_max[None, :] - h_min[:, None] <= rs)
+        w_full = (w_max[:, None] - w_min[None, :] <= rs) & (w_max[None, :] - w_min[:, None] <= rs)
+        all_cond = (is_cond & valid).view(n_blocks, _FLEX_BLOCK_SIZE).all(dim=1)
+        all_valid = valid.view(n_blocks, _FLEX_BLOCK_SIZE).all(dim=1)
+        full = (
+            (all_cond[:, None] | all_cond[None, :] | (t_full & h_full & w_full))
+            & all_valid[:, None]
+            & all_valid[None, :]
+        )
+        partial = active & ~full
+
+        def _pack_bool(mat: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+            cnt = mat.sum(dim=1).to(torch.int32)
+            order = torch.argsort(mat.to(torch.int8), dim=1, descending=True, stable=True).to(torch.int32)
+            return cnt.view(1, 1, n_blocks), order.view(1, 1, n_blocks, n_blocks)
+
+        kv_num, kv_idx = _pack_bool(partial)
+        f_num, f_idx = _pack_bool(full)
+
+        coords = torch.stack([pt, ph, pw], dim=-1).contiguous()
+        params_t = torch.tensor([n_cond, rt, rs], dtype=torch.int32, device=device)
+        mask_mod = _make_flex_3d_mask_mod(coords, params_t)
+
+        block_mask = _FlexBlockMask.from_kv_blocks(
+            kv_num_blocks=kv_num,
+            kv_indices=kv_idx,
+            full_kv_num_blocks=f_num,
+            full_kv_indices=f_idx,
+            BLOCK_SIZE=_FLEX_BLOCK_SIZE,
+            mask_mod=mask_mod,
+            seq_lengths=(L, L),
+        )
+        plan = {
+            "perm": perm,
+            "inv_perm": inv_perm,
+            "block_mask": block_mask,
+            "coords": coords,
+            "params": params_t,
+            "sparsity": 1.0 - float(active.float().mean().item()),
+        }
+
+        _FLEX_PLAN_CACHE[key] = plan
+        while len(_FLEX_PLAN_CACHE) > _FLEX_PLAN_CACHE_MAX:
+            _FLEX_PLAN_CACHE.popitem(last=False)
+        return plan
+
 
 def infer_token_grid(
     seq_len: int,
-    latent_shape: Tuple[int, ...],
+    latent_shape: Optional[Tuple[int, ...]],
     config: C2SConfig,
     is_h3: bool = False,
 ) -> Optional[Tuple[int, int, int, int]]:
     """
     Given attention sequence length `seq_len` and current visual latent shape
     (B, C, H, W) or (B, C, T, H, W), infer (t_tok, h_tok, w_tok, n_cond).
+    Returns None cleanly if `latent_shape` is missing or not 4D/5D.
     """
+    if latent_shape is None or len(latent_shape) not in (4, 5):
+        return None
+
     is_video = len(latent_shape) == 5
     if is_video:
         _, _, T, H, W = latent_shape
@@ -96,17 +316,44 @@ def infer_token_grid(
     return best
 
 
+def _extract_h3_layout_grid(
+    transformer_options: Dict[str, Any],
+    seq_len: int,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Read exact `(t_tok, h_tok, w_tok, n_cond)` directly from ComfyUI's
+    `minimax_h3_layout` (`PackedLayout`) when present and matching `seq_len`.
+    Returns None if not an H3 DiT block call (e.g., TokenRefiner text-only attention).
+    """
+    layout = transformer_options.get("minimax_h3_layout")
+    if layout is None:
+        return None
+    if getattr(layout, "seq_len", None) != seq_len:
+        return None
+    sig = getattr(layout, "signature", None)
+    segs = getattr(layout, "segments", None)
+    if not sig or len(sig) < 4 or not segs:
+        return None
+    _, latent_t, lat_h, lat_w = sig[:4]
+    t_tok = int(latent_t)
+    h_tok = int(lat_h) // 2
+    w_tok = int(lat_w) // 2
+    n_vis = t_tok * h_tok * w_tok
+    video_seg = next(((a, b) for a, b, kind in segs if kind == "video"), None)
+    if video_seg is None:
+        return None
+    va, vb = int(video_seg[0]), int(video_seg[1])
+    if (vb - va) != n_vis or vb != seq_len:
+        return None
+    return (t_tok, h_tok, w_tok, va)
+
+
 def _split_vis_cond(
     x: torch.Tensor,
     n_vis: int,
     n_cond: int,
     cond_pos: str,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Split [B, H, L, D] into (x_vis, x_cond):
-      - "prefix" (default for FLUX, SD3, MiniMax H3): [cond (0:n_cond), vis (n_cond:)]
-      - "suffix": [vis (0:n_vis), cond (n_vis:)]
-    """
     if cond_pos == "suffix":
         return x[:, :, :n_vis, :], x[:, :, n_vis:, :]
     return x[:, :, n_cond:, :], x[:, :, :n_cond, :]
@@ -272,7 +519,7 @@ def c2s_image_sparse_attention(
     step_idx: int,
     backend: str = "auto",
     cond_pos: str = "prefix",
-    stats_out: Optional[Dict[str, Any]] = None,
+    stats_out: Optional[Any] = None,
 ) -> torch.Tensor:
     col_major = (step_idx % 2 == 1)
     stride = h_tok if col_major else w_tok
@@ -282,6 +529,16 @@ def c2s_image_sparse_attention(
     else:
         window_radius = max(1, (win_sp * stride) // 2)
 
+    if backend == "spark_attn" and HAS_SPARK_ATTN and q.is_cuda:
+        keep_ratio = min(1.0, win_sp / max(1, num_lines))
+        spark_out = _run_c2s_spark_attention(
+            q, k, v, n_cond=n_cond, keep_ratio=keep_ratio, cond_pos=cond_pos
+        )
+        if spark_out is not None:
+            if stats_out is not None:
+                stats_out["last_backend"] = "c2s_sparse(spark)"
+            return spark_out
+
     if n_cond == 0:
         if col_major:
             q_p = _permute_2d_col_major(q, h_tok, w_tok)
@@ -289,11 +546,11 @@ def c2s_image_sparse_attention(
             v_p = _permute_2d_col_major(v, h_tok, w_tok)
             out_p, _, used = _sliding_window_1d_attention(q_p, k_p, v_p, window_radius, backend, return_lse=False)
             if stats_out is not None:
-                stats_out["last_backend"] = used
+                stats_out["last_backend"] = "c2s_sparse(flash1d)" if "flash" in used else ("c2s_coarse_dense" if "dense" in used else "c2s_sparse(sdpa1d)")
             return _unpermute_2d_col_major(out_p, h_tok, w_tok)
         out, _, used = _sliding_window_1d_attention(q, k, v, window_radius, backend, return_lse=False)
         if stats_out is not None:
-            stats_out["last_backend"] = used
+            stats_out["last_backend"] = "c2s_sparse(flash1d)" if "flash" in used else ("c2s_coarse_dense" if "dense" in used else "c2s_sparse(sdpa1d)")
         return out
 
     n_vis = h_tok * w_tok
@@ -318,7 +575,7 @@ def c2s_image_sparse_attention(
         )
 
     if stats_out is not None:
-        stats_out["last_backend"] = f"{used}+lse"
+        stats_out["last_backend"] = "c2s_sparse(flash1d)" if "flash" in used else ("c2s_coarse_dense" if "dense" in used else "c2s_sparse(sdpa1d)")
     out_img_cond, lse_img_cond = _sdpa_with_lse(q_img, k_cond, v_cond)
     out_img = _merge_attention_lse(out_local, lse_local, out_img_cond, lse_img_cond, q.dtype)
     return _join_vis_cond(out_img, out_cond, cond_pos)
@@ -450,6 +707,63 @@ def _chunked_3d_window_sdpa(
     return out, lse_flat
 
 
+def _run_c2s_spark_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    n_cond: int,
+    keep_ratio: float,
+    cond_pos: str = "prefix",
+    scale: Optional[float] = None,
+) -> Optional[torch.Tensor]:
+    """
+    Run ComfyUI's compiled `comfy_kitchen.sol_attn` in Spark-Attn mode
+    (key-grouped block-sparse attention with per-row global block summaries),
+    driven by C2S's dynamic sparsity budget `keep_ratio`.
+
+    Expects q, k, v in [B, nh, L, D]. Returns None if ineligible so caller falls back cleanly.
+    """
+    if not HAS_SPARK_ATTN or not q.is_cuda:
+        return None
+    B, nh, L, D = q.shape
+    if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return None
+    try:
+        if not _comfy_kitchen.sol_attn_is_available(q.device, D):
+            return None
+    except Exception:
+        return None
+
+    block_size = 64
+    if n_cond > 0 and cond_pos == "prefix":
+        sink_end = (n_cond + block_size - 1) // block_size
+        sink = [0, sink_end]
+        key_order_from = sink_end * block_size
+    else:
+        sink = [0, 0]
+        key_order_from = 0
+
+    qs = q.transpose(1, 2).contiguous()
+    ks = k.transpose(1, 2).contiguous()
+    vs = v.transpose(1, 2).contiguous()
+    orig_dtype = q.dtype
+    if orig_dtype == torch.float32 and torch.cuda.get_device_capability(q.device) >= (8, 0):
+        qs, ks, vs = qs.to(torch.bfloat16), ks.to(torch.bfloat16), vs.to(torch.bfloat16)
+
+    eff_keep = float(min(max(keep_ratio, 0.12), 0.95))
+    out = _comfy_kitchen.sol_attn(
+        qs, ks, vs,
+        tau=0.0,
+        scale=scale,
+        sink_blocks=sink,
+        sink_q=sink,
+        topk_ratio=eff_keep,
+        token_aug=0,
+        key_order_from=key_order_from,
+    ).to(orig_dtype)
+    return out.transpose(1, 2)
+
+
 def c2s_video_sparse_attention(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -462,18 +776,97 @@ def c2s_video_sparse_attention(
     win_sp: int,
     backend: str = "auto",
     cond_pos: str = "prefix",
-    stats_out: Optional[Dict[str, Any]] = None,
+    stats_out: Optional[Any] = None,
 ) -> torch.Tensor:
     """
     3D video C2S sparse attention with prefix (`[text, keyframes, refs, audio, video-last]`)
     or suffix condition tokens.
     """
+    L = q.shape[2]
+    if win_tm >= t_tok and win_sp >= h_tok and win_sp >= w_tok:
+        if stats_out is not None:
+            stats_out["last_backend"] = "c2s_coarse_dense"
+        return F.scaled_dot_product_attention(q, k, v)
+
+    # C2S theoretical token keep fraction from (win_tm, win_sp)
+    keep_ratio = (
+        min(1.0, win_tm / max(1, t_tok))
+        * min(1.0, win_sp / max(1, h_tok))
+        * min(1.0, win_sp / max(1, w_tok))
+    )
+
+    # 1. NATTEN NA3D (exact 3D neighborhood kernel, when installed)
+    prefer_natten = (
+        HAS_NATTEN_3D
+        and q.is_cuda
+        and backend in ("auto", "natten")
+        and (n_cond == 0 or HAS_NATTEN_3D_LSE)
+    )
+
+    # 2. ComfyUI Spark-Attn (fast compiled comfy_kitchen kernel with global block summaries)
+    #    Preferred in `spark_attn` mode, or in `auto` when NATTEN isn't installed and seq is long
+    can_spark = (
+        not prefer_natten
+        and HAS_SPARK_ATTN
+        and q.is_cuda
+        and backend in ("auto", "spark_attn")
+        and (backend == "spark_attn" or (L >= 12288 and keep_ratio < 0.85))
+    )
+    if can_spark:
+        if keep_ratio >= 0.85 and backend == "auto":
+            if stats_out is not None:
+                stats_out["last_backend"] = "c2s_dense_wide"
+            return F.scaled_dot_product_attention(q, k, v)
+        spark_out = _run_c2s_spark_attention(
+            q, k, v, n_cond=n_cond, keep_ratio=keep_ratio, cond_pos=cond_pos
+        )
+        if spark_out is not None:
+            if stats_out is not None:
+                stats_out["last_backend"] = "c2s_sparse(spark)"
+            return spark_out
+
+    # 3. Spatially-tiled PyTorch flex_attention (fused Triton 3D local window)
+    can_flex = (
+        not prefer_natten
+        and HAS_FLEX_ATTN
+        and q.is_cuda
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and backend in ("auto", "flex_attn")
+        and (backend == "flex_attn" or L >= 1024)
+    )
+    if can_flex:
+        compiled_flex = _get_compiled_flex_attention()
+        if compiled_flex is not None:
+            try:
+                plan = _get_or_build_flex_3d_plan(
+                    t_tok=t_tok, h_tok=h_tok, w_tok=w_tok, n_cond=n_cond,
+                    win_tm=win_tm, win_sp=win_sp, cond_pos=cond_pos, device=q.device,
+                )
+                # Skip permute/unpermute overhead on wide windows with negligible block sparsity
+                if backend == "auto" and plan["sparsity"] < 0.25:
+                    if stats_out is not None:
+                        stats_out["last_backend"] = "c2s_dense_wide"
+                    return F.scaled_dot_product_attention(q, k, v)
+                perm = plan["perm"]
+                inv_perm = plan["inv_perm"]
+                qp = q.index_select(2, perm)
+                kp = k.index_select(2, perm)
+                vp = v.index_select(2, perm)
+                op = compiled_flex(qp, kp, vp, block_mask=plan["block_mask"])
+                out = op.index_select(2, inv_perm)
+                if stats_out is not None:
+                    stats_out["last_backend"] = "c2s_sparse(flex3d)"
+                return out
+            except Exception:
+                pass
+
     if n_cond == 0:
         out, _, used = _video_3d_local_attention(
             q, k, v, t_tok, h_tok, w_tok, win_tm, win_sp, backend, return_lse=False
         )
         if stats_out is not None:
-            stats_out["last_backend"] = used
+            lbl = "c2s_sparse(natten)" if "natten" in used else ("c2s_coarse_dense" if "dense" in used else "c2s_sparse(sdpa3d)")
+            stats_out["last_backend"] = lbl
         return out
 
     n_vis = t_tok * h_tok * w_tok
@@ -486,7 +879,8 @@ def c2s_video_sparse_attention(
         q_vid, k_vid, v_vid, t_tok, h_tok, w_tok, win_tm, win_sp, backend, return_lse=True
     )
     if stats_out is not None:
-        stats_out["last_backend"] = f"{used}+lse"
+        lbl = "c2s_sparse(natten)" if "natten" in used else ("c2s_coarse_dense" if "dense" in used else "c2s_sparse(sdpa3d)")
+        stats_out["last_backend"] = lbl
     out_vid_cond, lse_vid_cond = _sdpa_with_lse(q_vid, k_cond, v_cond)
     out_vid = _merge_attention_lse(out_local, lse_local, out_vid_cond, lse_vid_cond, q.dtype)
     return _join_vis_cond(out_vid, out_cond, cond_pos)
@@ -494,15 +888,17 @@ def c2s_video_sparse_attention(
 
 def make_c2s_attention_override(
     config: C2SConfig,
-    state_ref: Dict[str, Any],
+    state_ref: Any,
     prev_override: Optional[Callable] = None,
 ) -> Callable:
     """Creates a ComfyUI-compatible `optimized_attention_override` callback."""
     def c2s_attention_override(original_func, *args, **kwargs):
+        transformer_options = kwargs.get("transformer_options") or {}
+        active_state = transformer_options.get("c2s_state", state_ref)
         fallback = (lambda *a, **kw: prev_override(original_func, *a, **kw)) if prev_override is not None else original_func
 
         if not config.enable_sparse or config.vsa_mode == "coarse_only":
-            state_ref["last_backend"] = "disabled_fallback"
+            active_state["last_backend"] = "disabled_fallback"
             return fallback(*args, **kwargs)
 
         q = args[0] if len(args) > 0 else kwargs.get("q")
@@ -532,38 +928,56 @@ def make_c2s_attention_override(
         if Lq != Lk:
             return fallback(*args, **kwargs)
 
-        t = state_ref.get("sigma", None)
-        latent_shape = state_ref.get("latent_shape", None)
-        full_latent_shape = state_ref.get("full_latent_shape", latent_shape)
-        step_idx = state_ref.get("step_idx", 0)
-        is_h3 = bool(state_ref.get("is_minimax_h3", config.is_minimax_h3))
+        t = active_state.get("sigma", None)
+        latent_shape = active_state.get("latent_shape", None)
+        full_latent_shape = active_state.get("full_latent_shape", latent_shape)
+        step_idx = active_state.get("step_idx", 0)
+        is_h3 = bool(active_state.get("is_minimax_h3", config.is_minimax_h3))
 
-        if t is None or latent_shape is None:
+        if t is None:
             return fallback(*args, **kwargs)
 
-        grid = infer_token_grid(Lq, latent_shape, config, is_h3=is_h3)
-        if grid is None:
-            return fallback(*args, **kwargs)
+        # Prefer exact MiniMax H3 PackedLayout when available (avoids TokenRefiner & heuristic guesswork)
+        h3_grid = _extract_h3_layout_grid(transformer_options, Lq)
+        if h3_grid is not None:
+            t_tok, h_tok, w_tok, n_cond = h3_grid
+            cond_pos = "prefix"
+            is_h3 = True
+        else:
+            # If H3 layout exists on transformer_options with a different seq_len (e.g., TokenRefiner), stay dense
+            if transformer_options.get("minimax_h3_layout") is not None:
+                return fallback(*args, **kwargs)
+            grid = infer_token_grid(Lq, latent_shape, config, is_h3=is_h3)
+            if grid is None:
+                return fallback(*args, **kwargs)
+            t_tok, h_tok, w_tok, n_cond = grid
+            cond_pos = "prefix" if config.cond_token_position == "auto" else config.cond_token_position
 
-        t_tok, h_tok, w_tok, n_cond = grid
-        # B2 fix: auto resolves to "prefix" for both FLUX/SD3 and MiniMax H3 (video always last)
-        cond_pos = "prefix" if config.cond_token_position == "auto" else config.cond_token_position
-        state_ref["last_n_cond"] = n_cond
-        state_ref["last_cond_pos"] = cond_pos
+        active_state["last_n_cond"] = n_cond
+        active_state["last_cond_pos"] = cond_pos
 
-        if full_latent_shape is not None and len(full_latent_shape) == len(latent_shape):
+        if (
+            full_latent_shape is not None
+            and latent_shape is not None
+            and len(full_latent_shape) == len(latent_shape)
+            and len(latent_shape) in (4, 5)
+        ):
             is_vid = len(latent_shape) == 5
             if is_vid:
-                pt = max(1, latent_shape[2] // t_tok)
-                ps = max(1, latent_shape[3] // h_tok)
+                pt = max(1, latent_shape[2] // max(1, t_tok))
+                ps = max(1, latent_shape[3] // max(1, h_tok))
                 full_t_tok = max(1, full_latent_shape[2] // pt)
                 full_h_tok = max(1, full_latent_shape[3] // ps)
                 full_w_tok = max(1, full_latent_shape[4] // ps)
             else:
-                ps = max(1, latent_shape[2] // h_tok)
+                ps = max(1, latent_shape[2] // max(1, h_tok))
                 full_t_tok = 1
                 full_h_tok = max(1, full_latent_shape[2] // ps)
                 full_w_tok = max(1, full_latent_shape[3] // ps)
+        elif full_latent_shape is not None and len(full_latent_shape) == 5 and is_h3:
+            full_t_tok = max(1, full_latent_shape[2])
+            full_h_tok = max(1, full_latent_shape[3] // 2)
+            full_w_tok = max(1, full_latent_shape[4] // 2)
         else:
             full_t_tok, full_h_tok, full_w_tok = t_tok, h_tok, w_tok
 
@@ -577,11 +991,13 @@ def make_c2s_attention_override(
             full_w_tok=full_w_tok,
             config=config,
         )
-        state_ref["last_window"] = (win_tm, win_sp)
+        active_state["last_window"] = (win_tm, win_sp)
 
         if t_tok <= 1:
             if win_sp >= max(h_tok, w_tok):
-                state_ref["last_backend"] = "dense_full_win"
+                active_state["last_backend"] = "c2s_coarse_dense"
+                return fallback(*args, **kwargs)
+            if transformer_options.get("block_index", None) == 0:
                 return fallback(*args, **kwargs)
             out_bhld = c2s_image_sparse_attention(
                 q_bhld, k_bhld, v_bhld,
@@ -589,11 +1005,14 @@ def make_c2s_attention_override(
                 win_sp=win_sp, step_idx=step_idx,
                 backend=config.attention_backend,
                 cond_pos=cond_pos,
-                stats_out=state_ref,
+                stats_out=active_state,
             )
         else:
             if win_tm >= t_tok and win_sp >= h_tok and win_sp >= w_tok:
-                state_ref["last_backend"] = "dense_full_win"
+                active_state["last_backend"] = "c2s_coarse_dense"
+                return fallback(*args, **kwargs)
+            # Keep block 0 dense (matching VSA / BlockSparseAttention dense_blocks="0") for global coherence
+            if transformer_options.get("block_index", None) == 0:
                 return fallback(*args, **kwargs)
             out_bhld = c2s_video_sparse_attention(
                 q_bhld, k_bhld, v_bhld,
@@ -601,7 +1020,7 @@ def make_c2s_attention_override(
                 win_tm=win_tm, win_sp=win_sp,
                 backend=config.attention_backend,
                 cond_pos=cond_pos,
-                stats_out=state_ref,
+                stats_out=active_state,
             )
 
         if skip_output_reshape:

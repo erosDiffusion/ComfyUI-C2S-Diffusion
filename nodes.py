@@ -7,8 +7,9 @@ WAN 2.2, FLUX, and Ideogram 4.
 
 from __future__ import annotations
 
+import math
 from functools import partial
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
@@ -21,7 +22,13 @@ from .c2s.schedule import (
     fit_power_spectrum_from_latents,
 )
 from .c2s.sparse_attention import make_c2s_attention_override
-from .c2s.spectral_ops import find_visual_part, is_nested_latent
+from .c2s.spectral_ops import (
+    find_visual_part,
+    find_visual_shape_index,
+    is_nested_latent,
+    spectral_downsample,
+)
+from .c2s.state import C2SRuntimeState
 from .c2s.sampler import sample_c2s
 
 try:
@@ -50,37 +57,438 @@ def _detect_fasth3_vsa_weights(model: Any) -> bool:
     return False
 
 
+def _detect_upstream_sparse_label(model: Any, topts: Dict[str, Any]) -> Optional[str]:
+    """Detect upstream ComfyUI BlockSparseAttention mode (`vsa`, `spark`, `sol`, `sla`)."""
+    try:
+        from comfy.patcher_extension import CallbacksMP
+        if hasattr(model, "get_callbacks"):
+            cbs = model.get_callbacks(CallbacksMP.ON_PREPARE_STATE, "block_sparse_attention")
+            for cb in cbs or ():
+                for cell in getattr(cb, "__closure__", None) or ():
+                    val = cell.cell_contents
+                    if hasattr(val, "vsa") and hasattr(val, "spark_attn"):
+                        if val.vsa:
+                            return "upstream_vsa"
+                        if val.spark_attn:
+                            return "upstream_spark"
+                        if getattr(val, "topk_ratio", 0.0) > 0.0:
+                            return "upstream_sla"
+                        return "upstream_sol"
+    except Exception:
+        pass
+    dit_replace = topts.get("patches_replace", {}).get("dit", {})
+    if any(isinstance(k, tuple) and len(k) >= 1 and k[0] == "double_block" for k in dit_replace.keys()):
+        return "upstream_sparse"
+    return None
+
+
+def _has_upstream_block_sparse_attention(model: Any, topts: Dict[str, Any]) -> bool:
+    """Detect whether ComfyUI's `BlockSparseAttention` (VSA/Spark/Sol-Attn) is wired upstream."""
+    return _detect_upstream_sparse_label(model, topts) is not None
+
+
+def _strip_upstream_block_sparse_attention(model: Any, topts: Dict[str, Any]) -> bool:
+    """
+    When `vsa_mode == 'force_c2s_sparse'`, remove upstream `BlockSparseAttention`
+    `double_block` patches & `ON_PREPARE_STATE` callback on the cloned ModelPatcher
+    so C2S sparse attention actually runs instead of being shadowed by VSA.
+    """
+    removed = False
+    try:
+        from comfy.patcher_extension import CallbacksMP
+        if hasattr(model, "get_callbacks") and model.get_callbacks(CallbacksMP.ON_PREPARE_STATE, "block_sparse_attention"):
+            model.remove_callbacks_with_key(CallbacksMP.ON_PREPARE_STATE, "block_sparse_attention")
+            removed = True
+            dit_replace = topts.get("patches_replace", {}).get("dit", {})
+            for k in list(dit_replace.keys()):
+                if isinstance(k, tuple) and len(k) >= 1 and k[0] == "double_block":
+                    dit_replace.pop(k, None)
+    except Exception:
+        pass
+    return removed
+
+
+def _adapt_h3_keyframes_for_coarse(
+    payload: Dict[str, Any],
+    cur_h: int,
+    cur_w: int,
+) -> Optional[Dict[str, Any]]:
+    """
+    If a MiniMax H3 `fl2va` payload carries video `keyframes` whose spatial grid
+    differs from the current coarse `(cur_h, cur_w)`, return a shallow copy of
+    `payload` with spectrally downsampled keyframe latents and refreshed
+    `cond_video_latents` (and dropped cached `layout` so `_forward` rebuilds it).
+    """
+    keyframes = payload.get("keyframes")
+    if not keyframes:
+        return None
+    needs_resize = False
+    for kf in keyframes:
+        z = kf.get("latent")
+        if z is not None and z.ndim == 5 and (z.shape[-2] != cur_h or z.shape[-1] != cur_w):
+            needs_resize = True
+            break
+    if not needs_resize:
+        return None
+
+    new_kfs = []
+    for kf in keyframes:
+        z = kf.get("latent")
+        if z is not None and z.ndim == 5 and (z.shape[-2] != cur_h or z.shape[-1] != cur_w):
+            z_c = spectral_downsample(z, z.shape[2], cur_h, cur_w, preserve_amplitude=True)
+            new_kfs.append({**kf, "latent": z_c})
+        else:
+            new_kfs.append(kf)
+
+    refs = payload.get("refs") or []
+    new_payload = {k: v for k, v in payload.items() if k != "layout"}
+    new_payload["keyframes"] = new_kfs
+    new_payload["cond_video_latents"] = (
+        [kf["latent"] for kf in new_kfs if kf.get("latent") is not None]
+        + [r["latent"] for r in refs if "latent" in r]
+    )
+    return new_payload
+
+
+def _build_aligned_h3_coarse_layout(
+    payload: Dict[str, Any],
+    text_len: int,
+    latent_t: int,
+    cur_h: int,
+    cur_w: int,
+    full_h: int,
+    full_w: int,
+    audio_t: int,
+    cache: Dict[Any, Any],
+) -> Optional[Any]:
+    """
+    Build a MiniMax H3 `PackedLayout` for coarse `(cur_h, cur_w)` whose spatial
+    RoPE `(h, w)` coordinates are center-aligned and aspect-locked to the target
+    full resolution `(full_h, full_w)`.
+
+    Stock `PackedLayout` uses `endpoint=False` (`arange(n) / n`), which shifts a
+    0.5x coarse grid by +16 px in both H and W relative to full-res `ref_img` and
+    late full-res steps, causing double-exposed/shifted ghost edges on static
+    objects. Mapping coarse patch `i` to:
+        u_i = (i + 0.5) / n_cur - 0.5 / n_full
+    places every 0.5x coarse patch at the exact midpoint of its 2x2 full-res
+    patches (0.0000 px shift) and preserves the exact full-res aspect ratio on
+    all intermediate resolutions.
+    """
+    lat_h = (cur_h + 1) // 2 * 2
+    lat_w = (cur_w + 1) // 2 * 2
+    full_lh = (full_h + 1) // 2 * 2
+    full_lw = (full_w + 1) // 2 * 2
+    if lat_h == full_lh and lat_w == full_lw:
+        return None
+
+    keyframes = payload.get("keyframes")
+    refs = payload.get("refs")
+    cache_key = (
+        text_len, latent_t, lat_h, lat_w, full_lh, full_lw, audio_t,
+        len(keyframes) if keyframes else 0,
+        len(refs) if refs else 0,
+    )
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        from comfy.ldm.minimax.model import PackedLayout
+    except Exception:
+        return None
+
+    layout = PackedLayout(
+        text_len, latent_t, lat_h, lat_w, audio_t,
+        keyframes=keyframes, refs=refs,
+    )
+
+    full_area = math.sqrt(full_lh * full_lw)
+    full_rh = full_lh / full_area
+    full_rw = full_lw / full_area
+    full_nh = max(1, full_lh // 2)
+    full_nw = max(1, full_lw // 2)
+    cur_nh = max(1, lat_h // 2)
+    cur_nw = max(1, lat_w // 2)
+
+    uh = (torch.arange(cur_nh, dtype=torch.float64) + 0.5) / cur_nh - 0.5 / full_nh
+    uw = (torch.arange(cur_nw, dtype=torch.float64) + 0.5) / cur_nw - 0.5 / full_nw
+    ah = (uh * full_rh + (1.0 - full_rh) / 2.0) * 32.0
+    aw = (uw * full_rw + (1.0 - full_rw) / 2.0) * 32.0
+
+    hh, ww = torch.meshgrid(ah, aw, indexing="ij")
+    aligned_frame = torch.stack([hh.reshape(-1), ww.reshape(-1)], dim=-1)
+    frame_rows = aligned_frame.shape[0]
+
+    pos = layout.position_ids.clone()
+    for a, b, kind in layout.segments:
+        n_rows = b - a
+        if kind in ("video", "cond") and n_rows > 0 and (n_rows % frame_rows == 0):
+            n_frames = n_rows // frame_rows
+            pos[a:b, 1:] = aligned_frame.repeat(n_frames, 1)
+        elif kind in ("audio", "cond_audio") and n_rows > 0 and (n_rows % 2 == 0):
+            half = n_rows // 2
+            pos[a:a + half, 2] = float(aw[0])
+            pos[a + half:b, 2] = float(aw[-1])
+    layout.position_ids = pos
+
+    if len(cache) >= 8:
+        cache.clear()
+    cache[cache_key] = layout
+    return layout
+
+
 class C2SConfigNode:
+    DESCRIPTION = (
+        "Configures Coarse-to-Sparse (C2S) Diffusion (arXiv:2612.10446): runs early denoising steps "
+        "on a coarse latent grid with Orthonormal DCT-II spectral noise expansion + timestep alignment, "
+        "then localizes self-attention late in denoising according to the model's power spectrum."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "preset": (list(MODEL_PRESETS.keys()), {"default": "FastH3 OmniRef 8-Step"}),
-                "use_preset_hyperparams": ("BOOLEAN", {"default": True}),
-                "delta": ("FLOAT", {"default": 0.0003, "min": 0.00005, "max": 0.99, "step": 0.0001, "round": 0.00001}),
-                "eta": ("FLOAT", {"default": 0.30, "min": 0.001, "max": 0.99, "step": 0.01, "round": 0.001}),
-                "min_spatial_scale": ("FLOAT", {"default": 0.5, "min": 0.125, "max": 1.0, "step": 0.025}),
-                "min_temporal_scale": ("FLOAT", {"default": 1.0, "min": 0.25, "max": 1.0, "step": 0.05}),
-                "stage_mode": (["continuous", "discrete"], {"default": "continuous"}),
-                "enable_coarse": ("BOOLEAN", {"default": True}),
-                "enable_sparse": ("BOOLEAN", {"default": True}),
-                "attention_backend": (["auto", "flash_attn", "natten", "sdpa"], {"default": "auto"}),
-                "vsa_mode": (["auto_defer", "force_c2s_sparse", "coarse_only"], {"default": "auto_defer"}),
-                "use_timestep_alignment": ("BOOLEAN", {"default": True}),
-                "debug_log": ("BOOLEAN", {"default": True}),
+                "preset": (
+                    list(MODEL_PRESETS.keys()),
+                    {
+                        "default": "FastH3 OmniRef 8-Step",
+                        "tooltip": (
+                            "Model family preset supplying calibrated power-law spectrum (A, beta), "
+                            "alignment, conditioning token layout, and default delta/eta schedule. "
+                            "Select 'Custom' or turn off use_preset_hyperparams to tune sliders manually."
+                        ),
+                    },
+                ),
+                "use_preset_hyperparams": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "When enabled (and preset != 'Custom'), uses the preset's calibrated delta, eta, "
+                            "min_spatial_scale, min_temporal_scale, and spatial_align. "
+                            "Disable this to override those sliders while keeping the preset's fitted spectrum."
+                        ),
+                    },
+                ),
+                "delta": (
+                    "FLOAT",
+                    {
+                        "default": 0.0003,
+                        "min": 0.00005,
+                        "max": 0.99,
+                        "step": 0.0001,
+                        "round": 0.00001,
+                        "tooltip": (
+                            "Spectral error tolerance (paper Eq. 5-7) controlling how long sampling stays coarse. "
+                            "Larger delta = more coarse steps (faster, less fine detail); "
+                            "smaller delta = switches to full resolution earlier (higher quality, slower). "
+                            "Active when use_preset_hyperparams is False or preset is Custom."
+                        ),
+                    },
+                ),
+                "eta": (
+                    "FLOAT",
+                    {
+                        "default": 0.30,
+                        "min": 0.001,
+                        "max": 0.99,
+                        "step": 0.01,
+                        "round": 0.001,
+                        "tooltip": (
+                            "Attention uncertainty threshold (paper Eq. 10-12) controlling late-step sparse windows. "
+                            "Smaller eta = wider/denser attention windows (higher quality, slower); "
+                            "larger eta = tighter/sparser windows (faster, more aggressive). "
+                            "Active when use_preset_hyperparams is False or preset is Custom."
+                        ),
+                    },
+                ),
+                "min_spatial_scale": (
+                    "FLOAT",
+                    {
+                        "default": 0.5,
+                        "min": 0.125,
+                        "max": 1.0,
+                        "step": 0.025,
+                        "tooltip": (
+                            "Minimum spatial resolution scale at the coarsest step (0.5 = half H and W = 25% tokens). "
+                            "Also sets the minimum spatial sparse attention window floor. "
+                            "Set to 1.0 to disable spatial coarsening."
+                        ),
+                    },
+                ),
+                "min_temporal_scale": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.25,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": (
+                            "Minimum temporal resolution scale for video models (1.0 = full temporal frames, no temporal coarsening). "
+                            "Keep at 1.0 for MiniMax H3 / FastH3 to preserve audio sync and the 17k+5 frame grid."
+                        ),
+                    },
+                ),
+                "stage_mode": (
+                    ["continuous", "discrete"],
+                    {
+                        "default": "continuous",
+                        "tooltip": (
+                            "'continuous': grows latent resolution smoothly per step from the closed-form power-law schedule (default C2S). "
+                            "'discrete': snaps to fixed scale tiers (e.g. 0.5 -> 0.75 -> 1.0) for fewer resolution transitions."
+                        ),
+                    },
+                ),
+                "enable_coarse": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Enable progressive coarse-to-fine latent resolution sampling (main source of speedup). "
+                            "Turn off to run full resolution on every step (useful for A/B baseline comparisons)."
+                        ),
+                    },
+                ),
+                "enable_sparse": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Enable C2S late-step sparse attention when C2S installs its own attention override. "
+                            "Ignored when vsa_mode defers attention to upstream BlockSparseAttention (VSA/Spark)."
+                        ),
+                    },
+                ),
+                "attention_backend": (
+                    ["auto", "spark_attn", "flash_attn", "natten", "flex_attn", "sdpa"],
+                    {
+                        "default": "auto",
+                        "tooltip": (
+                            "Kernel used when C2S runs its own sparse attention: "
+                            "'auto' picks natten -> spark_attn (>=12k tokens) -> flex_attn -> sdpa; "
+                            "'spark_attn' uses ComfyUI's compiled Spark-Attn with global block summaries driven by C2S's keep ratio; "
+                            "'flex_attn' uses spatially-tiled PyTorch flex_attention 3D windows; "
+                            "'natten' uses 3D NA3D (if installed); 'flash_attn' uses 1D sliding window for 2D images; 'sdpa' is chunked PyTorch fallback."
+                        ),
+                    },
+                ),
+                "vsa_mode": (
+                    ["auto_defer", "force_c2s_sparse", "coarse_only"],
+                    {
+                        "default": "auto_defer",
+                        "tooltip": (
+                            "How C2S coexists with upstream ComfyUI BlockSparseAttention (VSA / Spark / Sol): "
+                            "'auto_defer' (recommended for FastH3-VSA): keeps upstream VSA/Spark active and stacks C2S progressive coarse resolution on top; "
+                            "'force_c2s_sparse': bypasses upstream BlockSparseAttention and runs C2S's own sparse attention directly (best for dense-trained models); "
+                            "'coarse_only': never installs a C2S attention override."
+                        ),
+                    },
+                ),
+                "use_timestep_alignment": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Recalibrates the model timestep (and audio stream / PDD head interval on MiniMax H3) during "
+                            "DCT-II spectral noise expansion so expanded latents stay exactly on the flow-matching manifold. "
+                            "Strongly recommended, especially for distilled few-step models."
+                        ),
+                    },
+                ),
+                "debug_log": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": (
+                            "Prints a per-step C2S EVAL REPORT table to the ComfyUI console showing sigma, aligned sigma, "
+                            "latent TxHxW, token %, expansion flags, step latency (ms), active attention backend, and sparse window."
+                        ),
+                    },
+                ),
             },
             "optional": {
-                "A_sp_override": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 100000.0, "step": 0.01}),
-                "beta_sp_override": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 10.0, "step": 0.01}),
-                "A_tm_override": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 100000.0, "step": 0.01}),
-                "beta_tm_override": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 10.0, "step": 0.01}),
-                "spatial_align": ("INT", {"default": 2, "min": 1, "max": 16, "step": 1}),
-                "cond_token_position": (["auto", "prefix", "suffix"], {"default": "auto"}),
+                "A_sp_override": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 100000.0,
+                        "step": 0.01,
+                        "tooltip": (
+                            "Optional override for spatial power-law amplitude A_sp (P = A * |w|^(-beta)). "
+                            "Leave at 0.0 to use the preset's fitted value, or wire from 'C2S Fit Power Spectrum (Latent)'."
+                        ),
+                    },
+                ),
+                "beta_sp_override": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 10.0,
+                        "step": 0.01,
+                        "tooltip": (
+                            "Optional override for spatial power-law decay exponent beta_sp. "
+                            "Leave at 0.0 to use the preset's fitted value."
+                        ),
+                    },
+                ),
+                "A_tm_override": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 100000.0,
+                        "step": 0.01,
+                        "tooltip": (
+                            "Optional override for temporal power-law amplitude A_tm (used when min_temporal_scale < 1.0). "
+                            "Leave at 0.0 to use the preset's fitted value."
+                        ),
+                    },
+                ),
+                "beta_tm_override": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 10.0,
+                        "step": 0.01,
+                        "tooltip": (
+                            "Optional override for temporal power-law decay exponent beta_tm. "
+                            "Leave at 0.0 to use the preset's fitted value."
+                        ),
+                    },
+                ),
+                "spatial_align": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 1,
+                        "max": 16,
+                        "step": 1,
+                        "tooltip": (
+                            "Required latent spatial divisibility multiple (2 for 2x2 patchified DiTs like MiniMax H3, FLUX, WAN; "
+                            "2 * 16x VAE = 32px pixel multiple)."
+                        ),
+                    },
+                ),
+                "cond_token_position": (
+                    ["auto", "prefix", "suffix"],
+                    {
+                        "default": "auto",
+                        "tooltip": (
+                            "Where conditioning tokens (text, refs, keyframes, audio) sit relative to visual tokens in joint self-attention: "
+                            "'auto' uses the preset default ('prefix' for MiniMax H3, FLUX, SD3, where visual tokens are last)."
+                        ),
+                    },
+                ),
             },
         }
 
     RETURN_TYPES = ("C2S_CONFIG",)
     RETURN_NAMES = ("c2s_config",)
+    OUTPUT_TOOLTIPS = ("C2S schedule and sparse-attention configuration passed to C2S Model Patcher and C2S Progressive Sampler.",)
     FUNCTION = "create_config"
     CATEGORY = "sampling/C2S Diffusion"
 
@@ -110,7 +518,6 @@ class C2SConfigNode:
         spec = SPECTRUM_PRESETS[p["spectrum"]]
         is_h3 = bool(p.get("is_minimax_h3", False))
 
-        # B7 fix: explicit toggle controls whether preset hyperparams or slider widgets apply
         if use_preset_hyperparams and preset != "Custom":
             eff_delta = float(p["delta"])
             eff_eta = float(p["eta"])
@@ -164,58 +571,221 @@ class C2SConfigNode:
 
 
 class C2SModelPatcher:
+    DESCRIPTION = (
+        "Patches a ComfyUI MODEL for Coarse-to-Sparse (C2S) sampling: hooks flat-packed latent shapes, "
+        "handles MiniMax H3 PDD head alignment and fl2va keyframes during coarse stages, and installs "
+        "C2S sparse attention (or defers cleanly to upstream BlockSparseAttention when vsa_mode='auto_defer')."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "model": ("MODEL",),
-                "c2s_config": ("C2S_CONFIG",),
+                "model": (
+                    "MODEL",
+                    {
+                        "tooltip": (
+                            "Diffusion model to patch (wire AFTER BlockSparseAttention / MiniMaxH3SigmaShift "
+                            "so C2S can detect upstream VSA/Spark patches properly)."
+                        ),
+                    },
+                ),
+                "c2s_config": (
+                    "C2S_CONFIG",
+                    {
+                        "tooltip": "Configuration from 'C2S Schedule Config'.",
+                    },
+                ),
             }
         }
 
     RETURN_TYPES = ("MODEL",)
     RETURN_NAMES = ("model",)
+    OUTPUT_TOOLTIPS = ("C2S-patched model ready for BasicGuider / CFGGuider and C2S Progressive Sampler.",)
     FUNCTION = "patch_model"
     CATEGORY = "sampling/C2S Diffusion"
 
     def patch_model(self, model: Any, c2s_config: C2SConfig):
         m = model.clone()
         topts = m.model_options.setdefault("transformer_options", {})
-        c2s_state = topts.setdefault("c2s_state", {})
+
+        # Use a non-dict C2SRuntimeState so ComfyUI's copy_nested_dicts preserves the shared reference
+        existing_state = topts.get("c2s_state")
+        if isinstance(existing_state, C2SRuntimeState):
+            c2s_state = existing_state
+        elif isinstance(existing_state, dict):
+            c2s_state = C2SRuntimeState(existing_state)
+            topts["c2s_state"] = c2s_state
+        else:
+            c2s_state = C2SRuntimeState()
+            topts["c2s_state"] = c2s_state
+
         c2s_state["config"] = c2s_config
 
         has_vsa_weights = _detect_fasth3_vsa_weights(m)
         prev_override = topts.get("optimized_attention_override", None)
+        upstream_sparse_label = _detect_upstream_sparse_label(m, topts)
+        has_bsa = upstream_sparse_label is not None
         if has_vsa_weights:
             c2s_state["is_minimax_h3"] = True
+
+        c2s_state["has_upstream_vsa"] = bool(
+            has_bsa or (prev_override is not None and (has_vsa_weights or c2s_config.is_minimax_h3))
+        )
+        c2s_state["upstream_sparse_label"] = upstream_sparse_label or (
+            "upstream_override" if prev_override is not None else None
+        )
 
         prev_wrapper = m.model_options.get("model_function_wrapper", None)
 
         def c2s_unet_wrapper(apply_model_fn, params):
+            c_dict = params.get("c")
+            c_topts = c_dict.get("transformer_options") if isinstance(c_dict, dict) else None
+            active_state = (
+                c_topts.get("c2s_state", c2s_state)
+                if isinstance(c_topts, dict)
+                else c2s_state
+            )
+
             x_in = params.get("input", None)
             timestep = params.get("timestep", None)
+
+            # Propagate active coarse `latent_shapes` into `params["c"]` for ComfyUI 0.49 flat-packed models
+            cur_packed = active_state.get("cur_packed_shapes")
+            if isinstance(c_dict, dict) and cur_packed is not None and "latent_shapes" in c_dict:
+                c_dict["latent_shapes"] = list(cur_packed)
+
+            # Propagate per-step `[sigma_model, sigma_next]` for H3 PDD head bank alignment
+            step_ss = active_state.get("step_sample_sigmas")
+            if step_ss is not None and isinstance(c_topts, dict) and isinstance(c_topts.get("sample_sigmas"), torch.Tensor):
+                orig_ss = c_topts["sample_sigmas"]
+                c_topts["sample_sigmas"] = torch.tensor(
+                    [step_ss[0], step_ss[1]], dtype=orig_ss.dtype, device=orig_ss.device
+                )
+
+            # Resolve visual latent shape safely (never clobbering with a 3D flat-packed shape!)
+            vis_shape: Optional[Tuple[int, ...]] = None
             if x_in is not None:
-                _, primary = find_visual_part(x_in)
-                c2s_state["latent_shape"] = tuple(primary.shape)
-                if "full_latent_shape" not in c2s_state:
-                    c2s_state["full_latent_shape"] = tuple(primary.shape)
-                if is_nested_latent(x_in) and primary.ndim == 5 and primary.shape[1] == 24:
-                    c2s_state["is_minimax_h3"] = True
-            if timestep is not None and "sigma" not in c2s_state:
+                if not is_nested_latent(x_in) and isinstance(x_in, torch.Tensor) and x_in.ndim == 3:
+                    ls = c_dict.get("latent_shapes") if isinstance(c_dict, dict) else None
+                    if ls is None:
+                        ls = cur_packed
+                    if isinstance(ls, (list, tuple)) and len(ls) >= 1:
+                        v_idx = find_visual_shape_index(ls)
+                        cand = tuple(int(v) for v in ls[v_idx])
+                        if len(cand) in (4, 5):
+                            vis_shape = cand
+                else:
+                    _, primary = find_visual_part(x_in)
+                    if primary.ndim in (4, 5):
+                        vis_shape = tuple(primary.shape)
+
+                if vis_shape is not None:
+                    active_state["latent_shape"] = vis_shape
+                    if "full_latent_shape" not in active_state:
+                        active_state["full_latent_shape"] = vis_shape
+                    if len(vis_shape) == 5 and vis_shape[1] == 24 and (is_nested_latent(x_in) or x_in.ndim == 3):
+                        active_state["is_minimax_h3"] = True
+
+                    # Adapt MiniMax H3 fl2va keyframes & center-align coarse RoPE PackedLayout
+                    if (
+                        len(vis_shape) == 5
+                        and isinstance(c_dict, dict)
+                        and isinstance(c_dict.get("minimax_payload"), dict)
+                    ):
+                        payload_cur = c_dict["minimax_payload"]
+                        adapted = _adapt_h3_keyframes_for_coarse(
+                            payload_cur, vis_shape[-2], vis_shape[-1]
+                        )
+                        if adapted is not None:
+                            payload_cur = adapted
+                            c_dict["minimax_payload"] = payload_cur
+
+                        full_sh = active_state.get("full_latent_shape")
+                        ctx = c_dict.get("c_crossattn")
+                        if (
+                            full_sh is not None
+                            and len(full_sh) == 5
+                            and (vis_shape[-2] != full_sh[-2] or vis_shape[-1] != full_sh[-1])
+                            and ctx is not None
+                            and ctx.ndim >= 2
+                        ):
+                            ls_cur = c_dict.get("latent_shapes") or cur_packed
+                            aud_t = int(ls_cur[1][-1]) if (isinstance(ls_cur, (list, tuple)) and len(ls_cur) > 1) else 0
+                            rope_cache = active_state.setdefault("_h3_rope_layout_cache", {})
+                            aligned_layout = _build_aligned_h3_coarse_layout(
+                                payload=payload_cur,
+                                text_len=int(ctx.shape[1]),
+                                latent_t=int(vis_shape[2]),
+                                cur_h=int(vis_shape[-2]),
+                                cur_w=int(vis_shape[-1]),
+                                full_h=int(full_sh[-2]),
+                                full_w=int(full_sh[-1]),
+                                audio_t=aud_t,
+                                cache=rope_cache,
+                            )
+                            if aligned_layout is not None:
+                                c_dict["minimax_payload"] = {**payload_cur, "layout": aligned_layout}
+
+            if timestep is not None and "sigma" not in active_state:
                 t_val = float(timestep.flatten()[0].item())
-                c2s_state["sigma"] = t_val / 1000.0 if t_val > 1.05 else t_val
+                active_state["sigma"] = t_val / 1000.0 if t_val > 1.05 else t_val
+
             if prev_wrapper is not None:
                 return prev_wrapper(apply_model_fn, params)
             return apply_model_fn(params["input"], params["timestep"], **params["c"])
 
         m.set_model_unet_function_wrapper(c2s_unet_wrapper)
 
+        # Capture ComfyUI 0.49+ flat-packed `latent_shapes` from outer_sample
+        try:
+            from comfy.patcher_extension import WrappersMP
+
+            def _c2s_outer_sample_wrapper(executor, *args, **kwargs):
+                ls = kwargs.get("latent_shapes", None)
+                if ls is not None:
+                    c2s_state["packed_latent_shapes"] = [tuple(int(v) for v in s) for s in ls]
+                return executor(*args, **kwargs)
+
+            m.add_wrapper_with_key(WrappersMP.OUTER_SAMPLE, "c2s_capture_latent_shapes", _c2s_outer_sample_wrapper)
+        except Exception:
+            pass
+
         if c2s_config.vsa_mode == "coarse_only":
             return (m,)
-        if c2s_config.vsa_mode == "auto_defer" and prev_override is not None and (has_vsa_weights or c2s_config.is_minimax_h3):
+
+        if (
+            c2s_config.vsa_mode == "auto_defer"
+            and (has_bsa or prev_override is not None)
+            and (has_vsa_weights or c2s_config.is_minimax_h3)
+        ):
             if c2s_config.debug_log:
-                print("[C2S] Detected existing attention override (FastH3 VSA / Sage) — deferring sparse attention and keeping C2S progressive resolution active.")
+                print(
+                    "[C2S] Detected upstream attention override / BlockSparseAttention (FastH3 VSA) — "
+                    "deferring sparse attention and keeping C2S progressive resolution active.",
+                    flush=True,
+                )
             return (m,)
+
+        if c2s_config.vsa_mode == "force_c2s_sparse" and has_bsa:
+            if _strip_upstream_block_sparse_attention(m, topts):
+                prev_override = None
+                c2s_state["has_upstream_vsa"] = False
+                c2s_state["upstream_sparse_label"] = None
+                if c2s_config.debug_log:
+                    print(
+                        "[C2S] vsa_mode=force_c2s_sparse: bypassed upstream BlockSparseAttention on cloned model "
+                        "so C2S sparse attention runs directly.",
+                        flush=True,
+                    )
+
+        if has_vsa_weights and c2s_config.debug_log:
+            print(
+                "[C2S] WARNING: This checkpoint carries VSA-trained `to_gate_compress` layers (FastH3-VSA). "
+                "Running without ComfyUI's BlockSparseAttention(vsa) can degrade visual quality; for FastH3-VSA "
+                "checkpoints, keep BlockSparseAttention(vsa) enabled with vsa_mode='auto_defer' (C2S Coarse + VSA).",
+                flush=True,
+            )
 
         override = make_c2s_attention_override(c2s_config, c2s_state, prev_override=prev_override)
         topts["optimized_attention_override"] = override
@@ -223,17 +793,40 @@ class C2SModelPatcher:
 
 
 class C2SSamplerNode:
+    DESCRIPTION = (
+        "Custom ComfyUI SAMPLER implementing Coarse-to-Sparse (C2S) progressive-resolution sampling "
+        "with Orthonormal DCT-II spectral downsampling, spectral noise expansion, and timestep alignment. "
+        "Supports 4D images, 5D videos, NestedTensor AV latents, and ComfyUI 0.49+ flat-packed MiniMax H3 latents."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "c2s_config": ("C2S_CONFIG",),
-                "ode_solver": (["euler", "res_multistep", "heun"], {"default": "euler"}),
+                "c2s_config": (
+                    "C2S_CONFIG",
+                    {
+                        "tooltip": "Configuration from 'C2S Schedule Config' (connect the same config wired to C2S Model Patcher).",
+                    },
+                ),
+                "ode_solver": (
+                    ["euler", "res_multistep", "heun"],
+                    {
+                        "default": "euler",
+                        "tooltip": (
+                            "Flow-matching ODE integrator: "
+                            "'euler' (1 NFE/step, recommended for FastH3 OmniRef 8-Step and FLUX); "
+                            "'res_multistep' (1 NFE/step, recommended for FastH3 8-Step V2, auto-resets history on resolution jumps); "
+                            "'heun' (2 NFE/step, 2nd-order higher accuracy, ~2x slower)."
+                        ),
+                    },
+                ),
             }
         }
 
     RETURN_TYPES = ("SAMPLER",)
     RETURN_NAMES = ("sampler",)
+    OUTPUT_TOOLTIPS = ("C2S progressive SAMPLER to wire into SamplerCustomAdvanced.",)
     FUNCTION = "get_sampler"
     CATEGORY = "sampling/C2S Diffusion"
 
@@ -247,16 +840,37 @@ class C2SSamplerNode:
 
 
 class C2SPowerSpectrumFit:
+    DESCRIPTION = (
+        "Empirically fits the spatial and temporal power-law spectrum parameters (A_sp, beta_sp, A_tm, beta_tm) "
+        "from a clean VAE-encoded or denoised latent (paper Sec. B.1). Wire its outputs into C2S Schedule Config "
+        "overrides to calibrate C2S for a new model family."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "latent": ("LATENT",),
+                "latent": (
+                    "LATENT",
+                    {
+                        "tooltip": (
+                            "Clean 4D image, 5D video, or NestedTensor (MiniMax H3 AV) latent to measure. "
+                            "For best accuracy, pass a VAE-encoded real image/video or a fully denoised latent."
+                        ),
+                    },
+                ),
             }
         }
 
     RETURN_TYPES = ("FLOAT", "FLOAT", "FLOAT", "FLOAT", "STRING")
     RETURN_NAMES = ("A_sp", "beta_sp", "A_tm", "beta_tm", "summary")
+    OUTPUT_TOOLTIPS = (
+        "Fitted spatial power-law amplitude A_sp.",
+        "Fitted spatial power-law decay exponent beta_sp.",
+        "Fitted temporal power-law amplitude A_tm (0 for images).",
+        "Fitted temporal power-law decay exponent beta_tm (0 for images).",
+        "Human-readable summary of the fitted spectrum parameters.",
+    )
     FUNCTION = "fit_spectrum"
     CATEGORY = "sampling/C2S Diffusion"
 
@@ -273,23 +887,95 @@ class C2SPowerSpectrumFit:
 
 
 class C2SSchedulePreview:
+    DESCRIPTION = (
+        "Dry-run preview of the exact per-step C2S latent resolution and sparse attention window table "
+        "for a given resolution, step count, and flow shift before running inference."
+    )
+
     @classmethod
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "c2s_config": ("C2S_CONFIG",),
-                "width": ("INT", {"default": 1344, "min": 256, "max": 8192, "step": 32}),
-                "height": ("INT", {"default": 768, "min": 256, "max": 8192, "step": 32}),
-                "latent_frames": ("INT", {"default": 37, "min": 1, "max": 256, "step": 1}),
-                "steps": ("INT", {"default": 8, "min": 2, "max": 200, "step": 1}),
-                "sigma_shift": ("FLOAT", {"default": 12.0, "min": 1.0, "max": 20.0, "step": 0.5}),
-                "vae_downscale": ("INT", {"default": 16, "min": 4, "max": 32, "step": 4}),
-                "patch_size": ("INT", {"default": 2, "min": 1, "max": 4, "step": 1}),
+                "c2s_config": (
+                    "C2S_CONFIG",
+                    {"tooltip": "Configuration from 'C2S Schedule Config' to preview."},
+                ),
+                "width": (
+                    "INT",
+                    {
+                        "default": 1344,
+                        "min": 256,
+                        "max": 8192,
+                        "step": 32,
+                        "tooltip": "Target output pixel width (e.g. 1344 for 768p, 1920 for 1080p).",
+                    },
+                ),
+                "height": (
+                    "INT",
+                    {
+                        "default": 768,
+                        "min": 256,
+                        "max": 8192,
+                        "step": 32,
+                        "tooltip": "Target output pixel height (e.g. 768 for 768p, 1088 for 1080p).",
+                    },
+                ),
+                "latent_frames": (
+                    "INT",
+                    {
+                        "default": 37,
+                        "min": 1,
+                        "max": 256,
+                        "step": 1,
+                        "tooltip": "Number of latent temporal frames (1 for images; 37 for 124-frame MiniMax H3 videos).",
+                    },
+                ),
+                "steps": (
+                    "INT",
+                    {
+                        "default": 8,
+                        "min": 2,
+                        "max": 200,
+                        "step": 1,
+                        "tooltip": "Number of denoising steps matching your scheduler.",
+                    },
+                ),
+                "sigma_shift": (
+                    "FLOAT",
+                    {
+                        "default": 12.0,
+                        "min": 1.0,
+                        "max": 20.0,
+                        "step": 0.5,
+                        "tooltip": "Flow-matching sigma shift (12.0 for MiniMax H3 OmniRef, 3.0 for FLUX, 1.0 for unshifted linear).",
+                    },
+                ),
+                "vae_downscale": (
+                    "INT",
+                    {
+                        "default": 16,
+                        "min": 4,
+                        "max": 32,
+                        "step": 4,
+                        "tooltip": "Spatial VAE downscale factor (16 for MiniMax H3, 8 for WAN / FLUX / SD3).",
+                    },
+                ),
+                "patch_size": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 1,
+                        "max": 4,
+                        "step": 1,
+                        "tooltip": "DiT spatial patch size in latent space (2 for MiniMax H3, WAN, FLUX).",
+                    },
+                ),
             }
         }
 
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("schedule_table",)
+    OUTPUT_TOOLTIPS = ("Formatted per-step table of sigma, latent TxHxW, token grid TxHxW, and C2S sparse window.",)
     FUNCTION = "preview"
     CATEGORY = "sampling/C2S Diffusion"
 
@@ -308,7 +994,6 @@ class C2SSchedulePreview:
         target_w = max(2, width // vae_downscale)
         target_t = max(1, latent_frames)
 
-        # Apply flow-matching sigma shift (shift=1.0 is linear)
         raw = torch.linspace(1.0, 0.0, steps + 1).tolist()
         sigmas = [
             1.0 if s >= 1.0 else (0.0 if s <= 0.0 else (sigma_shift * s) / (1.0 + (sigma_shift - 1.0) * s))

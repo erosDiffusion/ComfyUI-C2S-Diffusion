@@ -1695,6 +1695,15 @@
           "link": null
         },
         {
+          "localized_name": "use_preset_hyperparams",
+          "name": "use_preset_hyperparams",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "use_preset_hyperparams"
+          },
+          "link": null
+        },
+        {
           "localized_name": "delta",
           "name": "delta",
           "type": "FLOAT",
@@ -1785,6 +1794,15 @@
           "link": null
         },
         {
+          "localized_name": "debug_log",
+          "name": "debug_log",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "debug_log"
+          },
+          "link": null
+        },
+        {
           "localized_name": "A_sp_override",
           "name": "A_sp_override",
           "shape": 7,
@@ -1858,8 +1876,9 @@
       ],
       "widgets_values": [
         "FastH3 OmniRef 8-Step",
-        0.02,
-        0.15,
+        true,
+        0.0003,
+        0.3,
         0.5,
         1,
         "continuous",
@@ -1867,6 +1886,7 @@
         true,
         "auto",
         "auto_defer",
+        true,
         true,
         0,
         0,
@@ -1877,8 +1897,9 @@
       ],
       "widgets_values_named": {
         "preset": "FastH3 OmniRef 8-Step",
-        "delta": 0.02,
-        "eta": 0.15,
+        "use_preset_hyperparams": true,
+        "delta": 0.0003,
+        "eta": 0.3,
         "min_spatial_scale": 0.5,
         "min_temporal_scale": 1,
         "stage_mode": "continuous",
@@ -1887,6 +1908,7 @@
         "attention_backend": "auto",
         "vsa_mode": "auto_defer",
         "use_timestep_alignment": true,
+        "debug_log": true,
         "A_sp_override": 0,
         "beta_sp_override": 0,
         "A_tm_override": 0,

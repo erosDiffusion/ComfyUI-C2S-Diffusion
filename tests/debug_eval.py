@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """
-Standalone Debug & Evaluation Suite for ComfyUI-C2S-Diffusion (v5).
+Standalone Debug & Evaluation Suite for ComfyUI-C2S-Diffusion (v7).
 
 Run directly inside your ComfyUI Python venv:
     python ComfyUI/custom_nodes/ComfyUI-C2S-Diffusion/tests/debug_eval.py
 
-Verifies all B1-B7 fixes, probes CUDA / FlashAttention / NATTEN (including
-`na3d(..., return_lse=True)` support), prints the 8-step FastH3 OmniRef & V2
-schedules, and runs a GPU/CPU attention micro-benchmark.
-Copy-paste the output block back for tuning or troubleshooting.
+Verifies:
+  - B1-B8 core C2S schedule, spectrum, NestedTensor, and flat-packed regressions
+  - B9 real ComfyUI 0.49 MiniMaxH3 end-to-end sampling (CFGGuider/BasicGuider,
+    KSAMPLER, flat-packed AV latents, PDD pdd_steps=32 heads, audio_scale=4.0,
+    live preview callback, OmniRef refs, fl2va keyframes, and C2S sparse attention)
+  - B10 CUDA spatially-tiled PyTorch flex_attention 3D sparse numerical parity
+  - Attention micro-benchmark on the local GPU
 """
 
 from __future__ import annotations
@@ -18,11 +21,14 @@ import os
 import sys
 import time
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
-# Load package from parent directory
+# Ensure ComfyUI root is importable if running from inside ComfyUI/custom_nodes/...
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+COMFY_ROOT = os.path.dirname(os.path.dirname(ROOT_DIR))
+if os.path.isdir(os.path.join(COMFY_ROOT, "comfy")) and COMFY_ROOT not in sys.path:
+    sys.path.insert(0, COMFY_ROOT)
+
 spec = importlib.util.spec_from_file_location(
     "ComfyUI_C2S_Diffusion",
     os.path.join(ROOT_DIR, "__init__.py"),
@@ -32,26 +38,25 @@ pkg = importlib.util.module_from_spec(spec)
 sys.modules["ComfyUI_C2S_Diffusion"] = pkg
 spec.loader.exec_module(pkg)
 
-from ComfyUI_C2S_Diffusion.c2s.schedule import (
-    C2SConfig,
-    activation_time,
-    compute_sparse_window,
-    frequency_cutoff,
-)
+from ComfyUI_C2S_Diffusion.c2s.schedule import compute_sparse_window
 from ComfyUI_C2S_Diffusion.c2s.sparse_attention import (
     HAS_FLASH_ATTN,
+    HAS_FLEX_ATTN,
     HAS_NATTEN_3D,
     HAS_NATTEN_3D_LSE,
+    HAS_SPARK_ATTN,
     c2s_video_sparse_attention,
-    make_c2s_attention_override,
 )
+from ComfyUI_C2S_Diffusion.c2s.spectral_ops import pack_flat_latent, unpack_flat_latent
 from ComfyUI_C2S_Diffusion.c2s.sampler import sample_c2s
 
 
 class MockNestedTensor:
     is_nested = True
+
     def __init__(self, tensors):
         self._tensors = list(tensors)
+
     def unbind(self):
         return tuple(self._tensors)
 
@@ -69,18 +74,177 @@ def shift_sigmas(steps: int, shift: float) -> torch.Tensor:
     return torch.tensor(vals, dtype=torch.float32)
 
 
+def run_real_comfy_h3_integration(cfg_node, patch_node, samp_node):
+    """B9: End-to-end test against ComfyUI 0.49's real MiniMaxH3 + CFGGuider + KSAMPLER."""
+    try:
+        import comfy.model_patcher
+        import comfy.samplers
+        import comfy.nested_tensor
+        import comfy.supported_models_base as smb
+        from comfy.model_base import MiniMaxH3, ModelType
+    except Exception as e:
+        print(f"[SKIP] B9 (ComfyUI runtime not importable: {e})")
+        return
+
+    class TinyH3Config(smb.BASE):
+        unet_config = {
+            "hidden_size": 256,
+            "num_layers": 2,
+            "token_refiner_num_layers": 1,
+            "num_attention_heads": 2,
+            "attention_head_dim": 128,
+            "ffn_hidden_size": 256,
+            "latents_dim": 24,
+            "audio_latents_dim": 32,
+            "patch_size": (1, 2, 2),
+            "text_dim": 64,
+            "timestep_input_dim": 32,
+            "time_embed_hidden_size": 128,
+            "time_embed_dim": 64,
+            "rope_inv_freq_len": 16,
+            "gate_compress": True,
+            "pdd_steps": 32,
+        }
+        sampling_settings = {"shift": 12.0, "audio_shift": 3.0, "multiplier": 1000.0}
+
+        def __init__(self):
+            self.unet_config = dict(self.unet_config)
+            self.latent_format = type(
+                "LF",
+                (),
+                {"process_in": lambda s, x: x, "process_out": lambda s, x: x, "latent_channels": 24},
+            )()
+            self.memory_usage_factor = 1.0
+            self.manual_cast_dtype = None
+            self.supported_inference_dtypes = [torch.float32]
+
+        def model_type(self):
+            return ModelType.FLOW_AV
+
+    m_base = MiniMaxH3(TinyH3Config(), model_type=ModelType.FLOW_AV, device="cpu")
+    # Initialize uninitialized weights/buffers (comfy.ops.disable_weight_init leaves torch.empty garbage)
+    with torch.no_grad():
+        freqs = 1.0 / (10000.0 ** (torch.arange(16, dtype=torch.float32) / 16.0))
+        m_base.diffusion_model.rope.inv_freq.copy_(freqs)
+        for name, p in m_base.diffusion_model.named_parameters():
+            if "norm" in name and "weight" in name:
+                p.fill_(1.0)
+            elif "bias" in name:
+                p.zero_()
+            else:
+                torch.nn.init.normal_(p, mean=0.0, std=0.02)
+    seen_video_shapes = []
+    seen_pdd_intervals = []
+    seen_video_rope_mids = []
+    orig_fwd = m_base.diffusion_model._forward
+
+    def spy_fwd(x, timestep, context, transformer_options={}, minimax_payload=None, **kwargs):
+        seen_video_shapes.append(tuple(x[0].shape))
+        ss = transformer_options.get("sample_sigmas")
+        if ss is not None:
+            seen_pdd_intervals.append(tuple(round(float(v), 4) for v in ss.tolist()))
+        out = orig_fwd(x, timestep, context, transformer_options=transformer_options, minimax_payload=minimax_payload, **kwargs)
+        lay = transformer_options.get("minimax_h3_layout")
+        if lay is not None:
+            va, vb, _ = next(s for s in lay.segments if s[2] == "video")
+            seen_video_rope_mids.append((
+                float(lay.position_ids[va:vb, 1].mean().item()),
+                float(lay.position_ids[va:vb, 2].mean().item()),
+            ))
+        return out
+
+    m_base.diffusion_model._forward = spy_fwd
+    patcher = comfy.model_patcher.ModelPatcher(
+        m_base, load_device=torch.device("cpu"), offload_device=torch.device("cpu")
+    )
+
+    c2s_cfg = cfg_node.create_config(
+        preset="FastH3 OmniRef 8-Step",
+        use_preset_hyperparams=True,
+        delta=0.0003,
+        eta=0.30,
+        min_spatial_scale=0.5,
+        min_temporal_scale=1.0,
+        stage_mode="continuous",
+        enable_coarse=True,
+        enable_sparse=True,
+        attention_backend="auto",
+        vsa_mode="auto_defer",
+        use_timestep_alignment=True,
+        debug_log=False,
+    )[0]
+    (patched,) = patch_node.patch_model(patcher, c2s_cfg)
+    (sampler,) = samp_node.get_sampler(c2s_cfg, "euler")
+
+    vid = torch.zeros(1, 24, 5, 48, 84)
+    aud = torch.zeros(1, 32, 2, 20)
+    latent = comfy.nested_tensor.NestedTensor([vid, aud])
+    noise = comfy.nested_tensor.NestedTensor([torch.randn_like(vid), torch.randn_like(aud)])
+    # Include an OmniRef reference image + a keyframe to test both ref2va and fl2va paths
+    ref_img_lat = torch.randn(1, 24, 1, 24, 42)
+    kf_lat = torch.randn(1, 24, 1, 48, 84)
+    cond = [[
+        torch.randn(1, 8, 64),
+        {
+            "minimax_refs": [{"kind": "image", "latent_h": 24, "latent_w": 42, "latent": ref_img_lat}],
+            "minimax_keyframes": [{"resolved_frame_index": 0, "latent": kf_lat}],
+        },
+    ]]
+    sigs_12 = shift_sigmas(8, 12.0)
+
+    guider = comfy.samplers.CFGGuider(patched)
+    guider.set_conds(cond, cond)
+    guider.set_cfg(1.0)
+
+    cb_shapes = []
+
+    def preview_cb(step, x0, x, total_steps):
+        assert x0.is_nested and x.is_nested, "Callback did not receive unpacked NestedTensors!"
+        cb_shapes.append((tuple(x0.unbind()[0].shape), tuple(x.unbind()[0].shape)))
+
+    out = guider.sample(noise, latent, sampler, sigs_12, callback=preview_cb, disable_pbar=True, seed=42)
+    out_vid, out_aud = out.unbind()
+    assert tuple(out_vid.shape) == (1, 24, 5, 48, 84), f"B9 FAILED: output vid shape {out_vid.shape}"
+    assert tuple(out_aud.shape) == (1, 32, 2, 20), f"B9 FAILED: output aud shape {out_aud.shape}"
+    assert torch.isfinite(out_vid).all() and torch.isfinite(out_aud).all(), "B9 FAILED: NaN/Inf in output!"
+    assert seen_video_shapes[0] == (1, 24, 5, 24, 42), f"B9 FAILED: step 0 was {seen_video_shapes[0]}"
+    assert seen_video_shapes[-1] == (1, 24, 5, 48, 84), f"B9 FAILED: final step was {seen_video_shapes[-1]}"
+    assert len(cb_shapes) == 8 and all(s0 == (1, 24, 5, 48, 84) and sx == (1, 24, 5, 48, 84) for s0, sx in cb_shapes), (
+        f"B9 FAILED: callback shapes mismatch: {cb_shapes}"
+    )
+    # Verify C2S attention override actually ran on late full-res steps without crashing
+    c2s_state = patched.model_options["transformer_options"]["c2s_state"]
+    assert c2s_state.get("last_window") is not None, "B9 FAILED: C2S sparse attention never executed!"
+    assert any(len(iv) == 2 for iv in seen_pdd_intervals), "B9 FAILED: PDD sample_sigmas alignment not applied!"
+    # B13: Verify coarse RoPE spatial midpoint matches full-res RoPE midpoint to < 1e-6 (eliminates +16px shift!)
+    full_mid_h, full_mid_w = seen_video_rope_mids[-1]
+    max_rope_drift = max(
+        max(abs(mh - full_mid_h), abs(mw - full_mid_w))
+        for mh, mw in seen_video_rope_mids
+    )
+    assert max_rope_drift < 1e-6, f"B13 FAILED: coarse RoPE midpoint drifted by {max_rope_drift:.6f}!"
+    print(
+        f"[PASS] B9+B13 (Real ComfyUI 0.49 MiniMaxH3 PDD-32 + refs + keyframes + preview cb + RoPE drift={max_rope_drift:.1e}): "
+        f"{[f'{s[3]}x{s[4]}' for s in seen_video_shapes]} | last_backend={c2s_state.get('last_backend')} win={c2s_state.get('last_window')}"
+    )
+
+
 def main():
     print("=" * 72)
-    print("ComfyUI-C2S-Diffusion v5 — Debug & Evaluation Suite")
+    print("ComfyUI-C2S-Diffusion v7 — Debug & Evaluation Suite")
     print("=" * 72)
 
-    # 1. Environment probe
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU-only"
     print(f"PyTorch: {torch.__version__} | Device: {gpu_name}")
-    print(f"Kernels: flash_attn={HAS_FLASH_ATTN} | natten_na3d={HAS_NATTEN_3D} | natten_na3d_lse={HAS_NATTEN_3D_LSE}")
+    print(
+        f"Kernels: spark_attn={HAS_SPARK_ATTN} | flash_attn={HAS_FLASH_ATTN} | "
+        f"natten_na3d={HAS_NATTEN_3D} | natten_na3d_lse={HAS_NATTEN_3D_LSE} | flex_attn={HAS_FLEX_ATTN}"
+    )
 
     cfg_node = pkg.NODE_CLASS_MAPPINGS["C2SConfigNode"]()
+    patch_node = pkg.NODE_CLASS_MAPPINGS["C2SModelPatcher"]()
+    samp_node = pkg.NODE_CLASS_MAPPINGS["C2SSamplerNode"]()
     preview_node = pkg.NODE_CLASS_MAPPINGS["C2SSchedulePreview"]()
 
     # 2. Regression check B1: KSAMPLER injects extra_args["denoise_mask"] = None
@@ -98,6 +262,7 @@ def main():
         def __init__(self):
             self.model_options = {"transformer_options": {}}
             self.vid_shapes = []
+
         def __call__(self, x, sigma, **kwargs):
             vid, aud = x.unbind()
             self.vid_shapes.append(tuple(vid.shape))
@@ -107,7 +272,6 @@ def main():
     aud = torch.randn(1, 32, 2, 207)
     sigs_12 = shift_sigmas(8, 12.0)
     m_b1 = DummyH3()
-    # Explicitly pass ComfyUI KSAMPLER's exact extra_args={"denoise_mask": None}
     out_b1 = sample_c2s(
         m_b1, MockNestedTensor([vid, aud]), sigs_12,
         extra_args={"denoise_mask": None},
@@ -118,7 +282,6 @@ def main():
     assert out_b1.unbind()[0].shape == vid.shape and out_b1.unbind()[1].shape == aud.shape
     print(f"[PASS] B1 (coarse active with denoise_mask=None): {[f'{s[3]}x{s[4]}' for s in m_b1.vid_shapes]}")
 
-    # Also verify real denoise_mask disables coarse safely
     m_b1_mask = DummyH3()
     sample_c2s(
         m_b1_mask, MockNestedTensor([vid, aud]), sigs_12,
@@ -135,7 +298,6 @@ def main():
     q = torch.randn(B, nh, L, D)
     k = torch.randn(B, nh, L, D)
     v = torch.randn(B, nh, L, D)
-    # Put huge distinctive values in cond prefix (0:n_cond) and check dense parity when full window
     dense_ref = F.scaled_dot_product_attention(q, k, v)
     stats = {}
     sp_out = c2s_video_sparse_attention(
@@ -143,7 +305,6 @@ def main():
         backend="sdpa", cond_pos="prefix", stats_out=stats,
     )
     assert torch.allclose(dense_ref, sp_out, atol=1e-5)
-    # Check that with a tiny spatial window=1, cond prefix (0:n_cond) STILL matches dense_ref identically!
     sp_win1 = c2s_video_sparse_attention(
         q, k, v, t_tok, h_tok, w_tok, n_cond, win_tm=2, win_sp=1,
         backend="sdpa", cond_pos="prefix", stats_out=stats,
@@ -175,13 +336,114 @@ def main():
     assert abs(cfg_custom_sliders.delta - 0.002) < 1e-6 and abs(cfg_custom_sliders.min_spatial_scale - 0.75) < 1e-6
     print("[PASS] B7 (use_preset_hyperparams=False honors sliders while keeping preset spectrum)")
 
-    # 7. Print FastH3 8-step schedules
+    # 7. Regression check B8: ComfyUI 0.49 flat-packed 3D latent [1, 1, N] with latent_shapes
+    vid_1080 = torch.randn(1, 24, 4, 68, 120)
+    aud_1080 = torch.randn(1, 32, 2, 207)
+    flat_x, flat_shapes = pack_flat_latent([vid_1080, aud_1080])
+    assert flat_x.ndim == 3 and flat_x.shape[:2] == (1, 1)
+
+    class DummyFlatH3:
+        def __init__(self, init_shapes):
+            self.model_options = {"transformer_options": {"latent_shapes": init_shapes}}
+            self.seen_vid_shapes = []
+            self.seen_aud_shapes = []
+
+        def __call__(self, x_flat, sigma, **kwargs):
+            cur_shapes = self.model_options["transformer_options"]["latent_shapes"]
+            streams = unpack_flat_latent(x_flat, cur_shapes)
+            self.seen_vid_shapes.append(tuple(streams[0].shape))
+            self.seen_aud_shapes.append(tuple(streams[1].shape))
+            out_flat, _ = pack_flat_latent([streams[0] * 0.5, streams[1] * 0.5])
+            return out_flat
+
+    m_b8 = DummyFlatH3(flat_shapes)
+    out_b8 = sample_c2s(
+        m_b8, flat_x, sigs_12,
+        extra_args={"denoise_mask": None},
+        disable=True, c2s_config=cfg_omni, ode_solver="euler",
+    )
+    assert out_b8.shape == flat_x.shape, f"B8 FAILED: output shape {out_b8.shape} != {flat_x.shape}"
+    assert m_b8.seen_vid_shapes[0] == (1, 24, 4, 34, 60), f"B8 FAILED: step 0 was {m_b8.seen_vid_shapes[0]}"
+    assert m_b8.seen_vid_shapes[-1] == (1, 24, 4, 68, 120), f"B8 FAILED: final step was {m_b8.seen_vid_shapes[-1]}"
+    assert all(s == (1, 32, 2, 207) for s in m_b8.seen_aud_shapes), "B8 FAILED: audio shape changed!"
+    assert m_b8.model_options["transformer_options"]["latent_shapes"] == flat_shapes, "B8 FAILED: latent_shapes not restored!"
+    print(f"[PASS] B8 (Flat-packed [1,1,{flat_x.shape[2]}] unpacked, coarse-sampled & restored): {[f'{s[3]}x{s[4]}' for s in m_b8.seen_vid_shapes]}")
+
+    # 8. Regression check B9: Real ComfyUI 0.49 MiniMaxH3 end-to-end integration
+    run_real_comfy_h3_integration(cfg_node, patch_node, samp_node)
+
+    # 9. Regression check B10: CUDA flex_attn_3d numerical parity against chunked_sdpa_3d
+    if device.type == "cuda" and HAS_FLEX_ATTN:
+        qt = torch.randn(1, 4, 128 + 2 * 12 * 16, 128, device=device, dtype=torch.bfloat16)
+        kt = torch.randn_like(qt)
+        vt = torch.randn_like(qt)
+        st_flex, st_sdpa = {}, {}
+        out_flex = c2s_video_sparse_attention(
+            qt, kt, vt, 2, 12, 16, 128, win_tm=2, win_sp=6,
+            backend="flex_attn", cond_pos="prefix", stats_out=st_flex,
+        )
+        out_sdpa = c2s_video_sparse_attention(
+            qt, kt, vt, 2, 12, 16, 128, win_tm=2, win_sp=6,
+            backend="sdpa", cond_pos="prefix", stats_out=st_sdpa,
+        )
+        max_err = (out_flex.float() - out_sdpa.float()).abs().max().item()
+        assert st_flex.get("last_backend") == "c2s_sparse(flex3d)", f"B10 FAILED: backend was {st_flex}"
+        assert max_err < 3e-2, f"B10 FAILED: flex_attn_3d max_err={max_err:.4f}"
+        print(f"[PASS] B10 (CUDA c2s_sparse(flex3d) exact parity vs sdpa3d: max_err={max_err:.5f})")
+
+    # 9b. Regression check B11: CUDA comfy_kitchen Spark-Attn backend
+    if device.type == "cuda" and HAS_SPARK_ATTN:
+        qs = torch.randn(1, 4, 128 + 4 * 12 * 16, 128, device=device, dtype=torch.bfloat16)
+        ks = torch.randn_like(qs)
+        vs = torch.randn_like(qs)
+        st_spark = {}
+        out_spark = c2s_video_sparse_attention(
+            qs, ks, vs, 4, 12, 16, 128, win_tm=4, win_sp=6,
+            backend="spark_attn", cond_pos="prefix", stats_out=st_spark,
+        )
+        assert st_spark.get("last_backend") == "c2s_sparse(spark)", f"B11 FAILED: backend was {st_spark}"
+        assert out_spark.shape == qs.shape and torch.isfinite(out_spark).all(), "B11 FAILED: invalid spark output"
+        print(f"[PASS] B11 (CUDA c2s_sparse(spark) via comfy_kitchen.sol_attn verified: shape={tuple(out_spark.shape)})")
+
+    # 9c. Regression check B12: Orthonormal DCT-II zero spatial shift, zero wrap-around ringing, zero temporal leakage
+    from ComfyUI_C2S_Diffusion.c2s.spectral_ops import spectral_noise_expansion, spectral_upsample_preview
+    n1, n2 = 34, 68
+    pos1 = (torch.arange(n1, dtype=torch.float32) + 0.5) / n1
+    pos2 = (torch.arange(n2, dtype=torch.float32) + 0.5) / n2
+    blob = torch.exp(-0.5 * ((pos1 - 0.5) / 0.1) ** 2).view(1, 1, 1, n1, 1).expand(1, 1, 2, n1, 60).clone()
+    blob_up = spectral_upsample_preview(blob, 2, n2, 120)
+    prof = blob_up[0, 0, 0, :, 60]
+    shift_px = abs(((pos2 * prof).sum() / prof.sum() - 0.5).item()) * 1088.0
+    assert shift_px < 1e-2, f"B12 FAILED: spatial shift was {shift_px:.4f} px!"
+    # Ramp (dark roof -> bright bottom) border ringing check
+    ramp = (pos1 * 2.0 - 1.0).view(1, 1, 1, n1, 1).expand(1, 1, 2, n1, 60).clone()
+    ramp_up = spectral_upsample_preview(ramp, 2, n2, 120)
+    ramp_true = (pos2 * 2.0 - 1.0)
+    ramp_err = (ramp_up[0, 0, 0, :, 30] - ramp_true).abs().max().item()
+    assert ramp_err < 0.02, f"B12 FAILED: boundary ringing err={ramp_err:.4f}!"
+    # Zero cross-frame leakage when target_t == cur_t
+    ramp_mod = ramp.clone()
+    ramp_mod[:, :, 0] += 100.0
+    ramp_mod_up = spectral_upsample_preview(ramp_mod, 2, n2, 120)
+    frame1_diff = (ramp_mod_up[:, :, 1] - ramp_up[:, :, 1]).abs().max().item()
+    assert frame1_diff < 1e-6, f"B12 FAILED: temporal leakage across locked T: {frame1_diff}"
+    # White Gaussian noise preservation under spectral_noise_expansion
+    gen = torch.Generator().manual_seed(123)
+    x_noise = 0.15 * torch.full((1, 24, 5, 34, 60), 2.0) + 0.85 * torch.randn((1, 24, 5, 34, 60), generator=gen)
+    x_exp, t_al = spectral_noise_expansion(x_noise, 5, 68, 120, t=0.85, use_timestep_alignment=True, generator=gen)
+    rem_noise = (x_exp - (1.0 - t_al) * 2.0) / t_al
+    assert abs(rem_noise.mean().item()) < 0.03 and abs(rem_noise.std().item() - 1.0) < 0.03, (
+        f"B12 FAILED: expanded noise mean={rem_noise.mean().item():.4f} std={rem_noise.std().item():.4f}"
+    )
+    print(f"[PASS] B12 (Orthonormal DCT-II: shift={shift_px:.6f}px, border_ringing={ramp_err:.5f}, temporal_leak={frame1_diff:.1e}, noise_std={rem_noise.std().item():.4f})")
+
+    # 10. Print FastH3 8-step schedules
     print("\n--- FastH3 OmniRef 8-Step Schedule (768x1344, Shift=12.0) ---")
     print(preview_node.preview(cfg_omni, 1344, 768, 37, 8, 12.0, 16, 2)[0])
 
-    # 8. Attention micro-benchmark on local device (synthetic H3 step: T=5, H=24, W=42, n_cond=512, D=128)
+    # 11. Attention micro-benchmark on local device (moderate size safe alongside loaded ComfyUI)
     print(f"\n--- Attention Micro-Benchmark on {gpu_name} ---")
-    B_b, nh_b, t_b, h_b, w_b, nc_b, d_b = 1, 8, 4, 24, 42, 512, 128
+    B_b, nh_b, t_b, h_b, w_b, nc_b, d_b = 1, 8, 8, 24, 42, 512, 128
     L_b = nc_b + t_b * h_b * w_b
     dtype_b = torch.bfloat16 if device.type == "cuda" else torch.float32
     qb = torch.randn(B_b, nh_b, L_b, d_b, device=device, dtype=dtype_b)
@@ -200,7 +462,6 @@ def main():
             torch.cuda.synchronize()
         return ((time.perf_counter() - t0) / iters) * 1000.0
 
-    # Full-res dense vs 0.5x coarse dense vs C2S 3D sparse
     ms_full_dense = bench(lambda: F.scaled_dot_product_attention(qb, kb, vb))
 
     L_coarse = nc_b + t_b * (h_b // 2) * (w_b // 2)
