@@ -1,7 +1,3 @@
-
-
-https://github.com/user-attachments/assets/e9742bd0-576e-4733-826f-a3d4921bbf8f
-
 # ComfyUI-C2S-Diffusion (v1.1 — MiniMax H3 / FastH3 Ready)
 
 **Unofficial ComfyUI implementation** of **Coarse-to-Sparse (C2S) Diffusion** —
@@ -20,7 +16,7 @@ closed form from the model's power spectrum (two hyperparameters: δ, η).
 
 ## Example output
 
-https://github.com/erosDiffusion/ComfyUI-C2S-Diffusion/releases/download/v1.1.0/h3_c2s_00002_.mp4
+https://github.com/user-attachments/assets/e9742bd0-576e-4733-826f-a3d4921bbf8f
 
 FastH3 **OmniRef 8-Step** + C2S — 1920×1088 (2.0 MP), 124 frames @ 24 fps, 8 steps,
 seed `87810657189914` — generated with the shipped workflow on an RTX 5090.
