@@ -24,7 +24,7 @@ Place this folder into `ComfyUI/custom_nodes/` — by git clone:
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone <repo-url> ComfyUI-C2S-Diffusion
+git clone https://github.com/erosDiffusion/ComfyUI-C2S-Diffusion.git
 ```
 
 or from a ZIP: extract so that `ComfyUI/custom_nodes/ComfyUI-C2S-Diffusion/__init__.py` exists.

@@ -6,7 +6,7 @@ license = { text = "MIT" }
 dependencies = ["torch>=2.1.0", "tqdm>=4.65.0"]
 
 [project.urls]
-Repository = "https://weiweiwu007.github.io/c2s/"
+Repository = "https://github.com/erosDiffusion/ComfyUI-C2S-Diffusion"
 
 [tool.comfy]
 PublisherId = "c2s-diffusion"
