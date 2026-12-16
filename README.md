@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/e9742bd0-576e-4733-826f-a3d4921bbf8f
+
 # ComfyUI-C2S-Diffusion (v1.1 — MiniMax H3 / FastH3 Ready)
 
 **Unofficial ComfyUI implementation** of **Coarse-to-Sparse (C2S) Diffusion** —
