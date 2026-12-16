@@ -5,10 +5,10 @@ Implements the mathematical formulation from:
   "Coarse-to-Sparse Diffusion for Efficient Image and Video Generation"
   Howard Xiao, Weiwei Wu, Gordon Wetzstein (Stanford University, arXiv:2612.10446)
 
-Includes full support and presets for:
+Includes calibrated presets for:
+  - MiniMax H3 / FastVideo FastH3 8-Step V2 & OmniRef (empirically fitted spectrum)
   - Image DiTs (FLUX 3, FLUX.2 Klein, Ideogram 4)
   - Video DiTs (WAN 2.2 A14B)
-  - Audio-Video DiTs (MiniMax H3 / FastVideo FastH3 8-Step V2 & OmniRef)
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import torch
 
 
 # ---------------------------------------------------------------------------
-# Official Presets (Table S1 & Table S2 of arXiv:2612.10446 + FastH3/H3)
+# Official & Empirically Fitted Presets (Tables S1 & S2 + FastH3 OmniRef fit)
 # ---------------------------------------------------------------------------
 
 SPECTRUM_PRESETS: Dict[str, Dict[str, float]] = {
@@ -38,11 +38,12 @@ SPECTRUM_PRESETS: Dict[str, Dict[str, float]] = {
         "beta_tm": 1.13,
     },
     "Video (MiniMax H3 / FastH3)": {
-        # Initialized from video latent power-law prior; can be refined via C2S Fit Power Spectrum
-        "A_sp": 1392.95,
-        "beta_sp": 2.50,
-        "A_tm": 9.96,
-        "beta_tm": 1.13,
+        # Empirically fitted on FastH3 OmniRef production latents (patch-token domain).
+        # Note: temporal spectrum is near-white (beta_tm ~ 0.06), confirming temporal lock.
+        "A_sp": 48.016,
+        "beta_sp": 2.421,
+        "A_tm": 1.111,
+        "beta_tm": 0.059,
     },
     "World-Action (LingBot-VA)": {
         "A_sp": 11.01,
@@ -53,34 +54,34 @@ SPECTRUM_PRESETS: Dict[str, Dict[str, float]] = {
 }
 
 MODEL_PRESETS: Dict[str, Dict[str, object]] = {
-    "FastH3 8-Step V2 (768p / 1MP)": {
-        "spectrum": "Video (MiniMax H3 / FastH3)",
-        "delta": 0.02,
-        "eta": 0.15,
-        "min_spatial_scale": 0.5,
-        "min_temporal_scale": 1.0,   # Keep T locked for 17k+5 grid, audio sync, and I2V keyframes
-        "spatial_align": 2,          # 16x VAE * 2x2 patch = 32px pixel multiple
-        "cond_token_position": "suffix",
-        "is_minimax_h3": True,
-    },
     "FastH3 OmniRef 8-Step": {
         "spectrum": "Video (MiniMax H3 / FastH3)",
-        "delta": 0.02,
-        "eta": 0.15,
+        "delta": 0.0003,             # Calibrated for Shift=12.0: ~3 coarse, 2 ramp, 3 full-res steps
+        "eta": 0.30,
+        "min_spatial_scale": 0.5,
+        "min_temporal_scale": 1.0,   # Temporal locked (17k+5 grid, audio sync, white temporal spectrum)
+        "spatial_align": 2,          # 16x VAE * 2x2 patch = 32px pixel multiple
+        "cond_token_position": "prefix",  # H3 PackedLayout = [text, keyframes, refs, audio, video-last]
+        "is_minimax_h3": True,
+    },
+    "FastH3 8-Step V2 (768p / 1MP)": {
+        "spectrum": "Video (MiniMax H3 / FastH3)",
+        "delta": 0.0005,             # Calibrated for Shift=10.0: ~4 coarse, 1 ramp, 3 full-res steps
+        "eta": 0.30,
         "min_spatial_scale": 0.5,
         "min_temporal_scale": 1.0,
         "spatial_align": 2,
-        "cond_token_position": "suffix",
+        "cond_token_position": "prefix",
         "is_minimax_h3": True,
     },
     "MiniMax H3 Base (768p / 1MP)": {
         "spectrum": "Video (MiniMax H3 / FastH3)",
-        "delta": 0.005,
-        "eta": 0.10,
+        "delta": 0.0003,
+        "eta": 0.25,
         "min_spatial_scale": 0.5,
         "min_temporal_scale": 1.0,
         "spatial_align": 2,
-        "cond_token_position": "suffix",
+        "cond_token_position": "prefix",
         "is_minimax_h3": True,
     },
     "FLUX 3 / FLUX Base (4K)": {
@@ -150,7 +151,7 @@ MODEL_PRESETS: Dict[str, Dict[str, object]] = {
         "min_spatial_scale": 0.25,
         "min_temporal_scale": 0.5,
         "spatial_align": 2,
-        "cond_token_position": "auto",
+        "cond_token_position": "prefix",
         "is_minimax_h3": False,
     },
 }
@@ -161,22 +162,22 @@ class C2SConfig:
     """Configuration for Coarse-to-Sparse (C2S) Diffusion inference."""
 
     # Power-law spectrum parameters: P_omega = A * |omega|^(-beta)
-    A_sp: float = 698.33
-    beta_sp: float = 1.48
-    A_tm: float = 9.96
-    beta_tm: float = 1.13
+    A_sp: float = 48.016
+    beta_sp: float = 2.421
+    A_tm: float = 1.111
+    beta_tm: float = 0.059
 
     # Core C2S hyperparameters (Sec. 4.1 & 4.2)
-    delta: float = 0.01  # Error tolerance for coarse resolution schedule (0, 1)
-    eta: float = 0.3     # Uncertainty threshold for sparse attention schedule (0, 1)
+    delta: float = 0.0003  # Error tolerance for coarse resolution schedule (0, 1)
+    eta: float = 0.30      # Uncertainty threshold for sparse attention schedule (0, 1)
 
     # Supported scale bounds (Sec. B.2)
-    min_spatial_scale: float = 0.25
-    min_temporal_scale: float = 0.5
+    min_spatial_scale: float = 0.5
+    min_temporal_scale: float = 1.0
 
     # Stage mode: "continuous" (default C2S) or "discrete" (for feature caching Sec. C.6)
     stage_mode: str = "continuous"
-    discrete_spatial_scales: Tuple[float, ...] = (0.25, 0.5, 1.0)
+    discrete_spatial_scales: Tuple[float, ...] = (0.5, 0.75, 1.0)
     discrete_temporal_scales: Tuple[float, ...] = (0.5, 1.0)
 
     # Ablation / feature toggles
@@ -198,18 +199,21 @@ class C2SConfig:
     patch_size_tm: int = 0
 
     # Conditioning token position in packed joint self-attention:
-    #   "prefix" -> [cond_tokens, vis_tokens] (FLUX, SD3)
-    #   "suffix" -> [vis_tokens, audio/text/ref_tokens] (MiniMax H3 / FastH3)
-    #   "auto"   -> "suffix" if is_minimax_h3 else "prefix"
-    cond_token_position: str = "auto"
+    #   "prefix" -> [cond_tokens, vis_tokens] (FLUX, SD3, MiniMax H3 / FastH3 where video is last)
+    #   "suffix" -> [vis_tokens, cond_tokens]
+    #   "auto"   -> resolves to "prefix"
+    cond_token_position: str = "prefix"
 
     # MiniMax H3 / FastH3 specific handling
     is_minimax_h3: bool = False
     # How to handle FastH3 VSA-trained checkpoints / existing attention overrides:
     #   "auto_defer"       -> Defer to FastH3's trained VSA if an override/VSA is active
     #   "force_c2s_sparse" -> Always apply C2S 3D sparse attention
-    #   "coarse_only"      -> Never install attention override (100% compatible with VSA/Sage/Sol-Attn)
+    #   "coarse_only"      -> Never install attention override (100% compatible with VSA/Sage)
     vsa_mode: str = "auto_defer"
+
+    # Emit detailed per-step timing, resolution, and attention backend telemetry to console
+    debug_log: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +232,7 @@ def activation_time(omega: float, A: float, beta: float, delta: float) -> float:
     Eq. (5): delta-optimal activation time of frequency omega.
         t_omega = (1 + sqrt(delta / (P_omega * (1 + P_omega - delta))))^(-1)
     """
-    delta = min(max(delta, 1e-7), 1.0 - 1e-7)
+    delta = min(max(delta, 1e-8), 1.0 - 1e-8)
     p = power_spectrum(omega, A, beta)
     if not math.isfinite(p):
         return 1.0
@@ -247,7 +251,7 @@ def frequency_cutoff(t: float, A: float, beta: float, delta: float) -> float:
     if t <= 1e-6:
         return float("inf")
 
-    delta = min(max(delta, 1e-7), 1.0 - 1e-7)
+    delta = min(max(delta, 1e-8), 1.0 - 1e-8)
     sigma_t = t / (1.0 - t)
     one_minus_d = 1.0 - delta
     p_crit = 0.5 * (-one_minus_d + math.sqrt(one_minus_d * one_minus_d + 4.0 * delta * sigma_t * sigma_t))
@@ -405,6 +409,8 @@ def compute_sparse_window(
     Eq. (12) + Sec. B.2 lower-bound cap:
         a(t) = G(t) / omega_eta(t)
     Returns (win_tm, win_sp) in tokens at the current resolution.
+    Temporal floor is tied directly to `config.min_temporal_scale` (B5 fix:
+    when min_temporal_scale == 1.0, temporal attention stays dense).
     """
     if not config.enable_sparse:
         return cur_t_tok, max(cur_h_tok, cur_w_tok)
@@ -418,7 +424,7 @@ def compute_sparse_window(
     else:
         win_sp = int(math.ceil(g_sp / omega_eta_sp))
 
-    if cur_t_tok <= 1 or config.A_tm <= 0.0 or config.beta_tm <= 0.0:
+    if cur_t_tok <= 1 or config.min_temporal_scale >= 1.0 or config.A_tm <= 0.0 or config.beta_tm <= 0.0:
         win_tm = cur_t_tok
     else:
         omega_eta_tm = highest_resolved_frequency(t, config.A_tm, config.beta_tm, config.eta)
@@ -431,9 +437,7 @@ def compute_sparse_window(
 
     min_h_tok = max(1, int(math.ceil(full_h_tok * config.min_spatial_scale)))
     min_w_tok = max(1, int(math.ceil(full_w_tok * config.min_spatial_scale)))
-    min_t_tok = 1 if full_t_tok <= 1 else max(
-        1, int(math.ceil(full_t_tok * min(config.min_temporal_scale, 0.5 if config.is_minimax_h3 else 1.0)))
-    )
+    min_t_tok = 1 if full_t_tok <= 1 else max(1, int(math.ceil(full_t_tok * config.min_temporal_scale)))
 
     if cur_t_tok <= 1:
         min_sp_for_1d = max(1, int(math.ceil((min_h_tok * min_w_tok) / max(1, g_sp))))
@@ -460,14 +464,15 @@ def fit_power_spectrum_from_latents(
     """
     Estimate (A_sp, beta_sp, A_tm, beta_tm) from clean VAE latents using
     orthonormal Fourier transforms and log-log least squares (Sec. B.1).
-
-    Supports:
-      - ComfyUI NestedTensor((video, audio)) -> automatically unwraps video tensor
-      - 4D image latents [B, C, H, W] -> returns (A_sp, beta_sp, 0.0, 0.0)
-      - 5D video latents [B, C, T, H, W] -> returns (A_sp, beta_sp, A_tm, beta_tm)
     """
     if getattr(latents, "is_nested", False) and hasattr(latents, "unbind"):
-        latents = latents.unbind()[0]
+        parts = latents.unbind()
+        chosen = parts[0]
+        for p in parts:
+            if p.ndim == 5:
+                chosen = p
+                break
+        latents = chosen
 
     x = latents.detach().float()
     is_video = x.ndim == 5
@@ -536,6 +541,6 @@ def _log_log_fit(freqs: List[float], powers: List[float]) -> Tuple[float, float]
         return float(math.exp(ly_mean.item())), 1.5
     slope = (((lx - lx_mean) * (ly - ly_mean)).sum().item()) / denom
     intercept = ly_mean.item() - slope * lx_mean.item()
-    beta = max(0.1, -slope)
+    beta = max(0.01, -slope)
     A = max(1e-3, math.exp(intercept))
     return A, beta

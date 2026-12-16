@@ -1,9 +1,9 @@
 """
 Spectral operations for Coarse-to-Sparse (C2S) Diffusion resolution transitions.
 
-Supports both standard 4D/5D PyTorch tensors AND ComfyUI NestedTensor((video, audio))
-used by MiniMax H3 / FastH3 (applying spectral scaling strictly to the video branch
-while keeping audio latents phase-locked and unmodified).
+Supports standard 4D/5D PyTorch tensors AND ComfyUI NestedTensor((video, audio))
+used by MiniMax H3 / FastH3 (applying spectral scaling strictly to the 5D video
+tensor regardless of index order, while keeping audio latents phase-locked).
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ def pack_nested_like(template: Any, tensors: List[torch.Tensor]) -> Any:
         return ComfyNestedTensor(tensors)
     return type(template)(tensors)
 
+
 def find_visual_part(x: Any) -> Tuple[int, torch.Tensor]:
     """
     Locate the visual (5D video or 4D image) tensor inside a NestedTensor or regular Tensor.
@@ -45,7 +46,6 @@ def find_visual_part(x: Any) -> Tuple[int, torch.Tensor]:
                 return idx, t
         return 0, parts[0]
     return 0, x
-
 
 
 def _crop_fft_1d(spec: torch.Tensor, dim: int, target_size: int) -> torch.Tensor:
@@ -124,10 +124,7 @@ def spectral_downsample(
     target_h: int,
     target_w: int,
 ) -> Any:
-    """
-    Orthonormal spectral downsampling of a 4D [B, C, H, W], 5D [B, C, T, H, W],
-    or ComfyUI NestedTensor((video, audio)) latent.
-    """
+    """Orthonormal spectral downsampling of a 4D, 5D, or NestedTensor latent."""
     if is_nested_latent(x):
         vis_idx, _ = find_visual_part(x)
         parts = list(x.unbind())
@@ -194,8 +191,8 @@ def spectral_noise_expansion(
 ) -> Tuple[Any, float]:
     """
     Spectral noise expansion and timestep alignment (Sec. 4.1 / SPEED [97]).
-    For MiniMax H3 NestedTensor((video, audio)), expands the video tensor while
-    keeping audio latents completely untouched.
+    For MiniMax H3 NestedTensor, expands only the 5D video tensor while keeping
+    audio latents completely untouched.
     """
     if is_nested_latent(x_coarse):
         vis_idx, _ = find_visual_part(x_coarse)

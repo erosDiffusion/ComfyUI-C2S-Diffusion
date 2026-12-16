@@ -12,6 +12,7 @@ from .schedule import (
     power_spectrum,
 )
 from .spectral_ops import (
+    find_visual_part,
     is_nested_latent,
     pack_nested_like,
     spectral_downsample,

@@ -4,16 +4,17 @@ Coarse-to-Sparse (C2S) Diffusion — Spatiotemporal Sparse Attention Override.
 Implements Sec. 4.2 & Sec. B.3 of arXiv:2612.10446 with full MiniMax H3 / FastH3 support:
   - 2D Images: Alternating row-major / column-major 1D sliding-window FlashAttention
     (with chunked SDPA fallback).
-  - 3D Videos: 3D neighborhood attention (NATTEN `na3d` with chunked 3D SDPA fallback).
-  - Full condition-token interaction: Supports BOTH prefix conditioning
-    (`[text, vis]` for FLUX/SD3) and suffix conditioning (`[vis, audio, text, ref]`
-    for MiniMax H3 / FastH3, including large Qwen3-VL + audio + reference sequences),
-    merged via exact online-softmax log-sum-exp (LSE).
-  - FastH3 VSA compatibility: Can chain/defer to an existing VSA attention override.
+  - 3D Videos: 3D neighborhood attention (NATTEN `na3d` with optional `return_lse=True`
+    probe for NATTEN >= 0.20, falling back cleanly to chunked 3D SDPA).
+  - Prefix conditioning layout (`[text, keyframes, refs, audio, video-last]` for H3,
+    `[text, image]` for FLUX/SD3), plus optional suffix mode, merged via exact
+    online-softmax log-sum-exp (LSE).
+  - Live telemetry reporting of the exact backend & window used at every step.
 """
 
 from __future__ import annotations
 
+import inspect
 import math
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -31,16 +32,21 @@ except Exception:
 
 try:
     import natten
-    _na3d = getattr(natten, "na3d", None) or getattr(natten.functional, "na3d", None)
+    _na3d = getattr(natten, "na3d", None) or getattr(getattr(natten, "functional", None), "na3d", None)
     HAS_NATTEN_3D = _na3d is not None
+    if HAS_NATTEN_3D:
+        try:
+            _na3d_sig = inspect.signature(_na3d)
+            HAS_NATTEN_3D_LSE = "return_lse" in _na3d_sig.parameters
+        except Exception:
+            HAS_NATTEN_3D_LSE = False
+    else:
+        HAS_NATTEN_3D_LSE = False
 except Exception:
     _na3d = None
     HAS_NATTEN_3D = False
+    HAS_NATTEN_3D_LSE = False
 
-
-# ---------------------------------------------------------------------------
-# Token Grid Inference (supports FLUX, WAN 2.2, and MiniMax H3 / FastH3)
-# ---------------------------------------------------------------------------
 
 def infer_token_grid(
     seq_len: int,
@@ -50,18 +56,15 @@ def infer_token_grid(
 ) -> Optional[Tuple[int, int, int, int]]:
     """
     Given attention sequence length `seq_len` and current visual latent shape
-    (B, C, H, W) or (B, C, T, H, W), infer:
-        (t_tok, h_tok, w_tok, n_cond)
-    where `n_cond = seq_len - (t_tok * h_tok * w_tok) >= 0`.
+    (B, C, H, W) or (B, C, T, H, W), infer (t_tok, h_tok, w_tok, n_cond).
     """
     is_video = len(latent_shape) == 5
     if is_video:
         _, _, T, H, W = latent_shape
         if is_h3 or config.is_minimax_h3:
-            # MiniMax H3 DiT always uses patch_size = [1, 2, 2]
             pt_candidates = [config.patch_size_tm] if config.patch_size_tm > 0 else [1]
             ps_candidates = [config.patch_size_sp] if config.patch_size_sp > 0 else [2]
-            max_cond = 65536  # H3 packs audio + Qwen3-VL text + optional Ref2VA tokens
+            max_cond = 65536
         else:
             pt_candidates = [config.patch_size_tm] if config.patch_size_tm > 0 else [1, 2]
             ps_candidates = [config.patch_size_sp] if config.patch_size_sp > 0 else [2, 1, 4]
@@ -99,7 +102,11 @@ def _split_vis_cond(
     n_cond: int,
     cond_pos: str,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Split [B, H, L, D] into (x_vis, x_cond) for either prefix or suffix cond layout."""
+    """
+    Split [B, H, L, D] into (x_vis, x_cond):
+      - "prefix" (default for FLUX, SD3, MiniMax H3): [cond (0:n_cond), vis (n_cond:)]
+      - "suffix": [vis (0:n_vis), cond (n_vis:)]
+    """
     if cond_pos == "suffix":
         return x[:, :, :n_vis, :], x[:, :, n_vis:, :]
     return x[:, :, n_cond:, :], x[:, :, :n_cond, :]
@@ -110,15 +117,10 @@ def _join_vis_cond(
     x_cond: torch.Tensor,
     cond_pos: str,
 ) -> torch.Tensor:
-    """Re-concatenate (x_vis, x_cond) in the original sequence order."""
     if cond_pos == "suffix":
         return torch.cat([x_vis, x_cond], dim=2)
     return torch.cat([x_cond, x_vis], dim=2)
 
-
-# ---------------------------------------------------------------------------
-# Exact Online-Softmax (LSE) Merge
-# ---------------------------------------------------------------------------
 
 def _sdpa_with_lse(
     q: torch.Tensor,
@@ -126,10 +128,6 @@ def _sdpa_with_lse(
     v: torch.Tensor,
     q_chunk_size: int = 2048,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """
-    Memory-bounded dense attention returning (output [B, H, Lq, D], lse [B, H, Lq, 1]).
-    Chunked along Lq so large MiniMax H3 visual-to-condition blocks stay low-VRAM.
-    """
     B, nh, Lq, D = q.shape
     scale = 1.0 / math.sqrt(D)
     if Lq <= q_chunk_size:
@@ -169,10 +167,6 @@ def _merge_attention_lse(
     return merged.to(out_dtype)
 
 
-# ---------------------------------------------------------------------------
-# 2D Image Sparse Attention: Alternating Row/Col 1D Sliding Window (Sec. B.3)
-# ---------------------------------------------------------------------------
-
 def _permute_2d_col_major(x: torch.Tensor, h: int, w: int) -> torch.Tensor:
     B, nh, _, D = x.shape
     return x.view(B, nh, h, w, D).permute(0, 1, 3, 2, 4).reshape(B, nh, w * h, D).contiguous()
@@ -190,13 +184,13 @@ def _sliding_window_1d_attention(
     window_radius: int,
     backend: str,
     return_lse: bool = False,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], str]:
     B, nh, L, D = q.shape
     if window_radius >= L - 1:
         if return_lse:
             out, lse = _sdpa_with_lse(q, k, v)
-            return out.to(q.dtype), lse
-        return F.scaled_dot_product_attention(q, k, v), None
+            return out.to(q.dtype), lse, "dense_sdpa"
+        return F.scaled_dot_product_attention(q, k, v), None, "dense_sdpa"
 
     use_flash = (
         HAS_FLASH_ATTN
@@ -215,14 +209,15 @@ def _sliding_window_1d_attention(
                 window_size=(window_radius, window_radius),
                 return_attn_probs=True,
             )
-            return out_f.transpose(1, 2), lse_f.unsqueeze(-1)
+            return out_f.transpose(1, 2), lse_f.unsqueeze(-1), "flash_attn_1d"
         out_f = _flash_attn_func(
             qf, kf, vf,
             window_size=(window_radius, window_radius),
         )
-        return out_f.transpose(1, 2), None
+        return out_f.transpose(1, 2), None, "flash_attn_1d"
 
-    return _chunked_1d_window_sdpa(q, k, v, window_radius, return_lse=return_lse)
+    out, lse = _chunked_1d_window_sdpa(q, k, v, window_radius, return_lse=return_lse)
+    return out, lse, "chunked_sdpa_1d"
 
 
 def _chunked_1d_window_sdpa(
@@ -277,6 +272,7 @@ def c2s_image_sparse_attention(
     step_idx: int,
     backend: str = "auto",
     cond_pos: str = "prefix",
+    stats_out: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
     col_major = (step_idx % 2 == 1)
     stride = h_tok if col_major else w_tok
@@ -291,9 +287,13 @@ def c2s_image_sparse_attention(
             q_p = _permute_2d_col_major(q, h_tok, w_tok)
             k_p = _permute_2d_col_major(k, h_tok, w_tok)
             v_p = _permute_2d_col_major(v, h_tok, w_tok)
-            out_p, _ = _sliding_window_1d_attention(q_p, k_p, v_p, window_radius, backend, return_lse=False)
+            out_p, _, used = _sliding_window_1d_attention(q_p, k_p, v_p, window_radius, backend, return_lse=False)
+            if stats_out is not None:
+                stats_out["last_backend"] = used
             return _unpermute_2d_col_major(out_p, h_tok, w_tok)
-        out, _ = _sliding_window_1d_attention(q, k, v, window_radius, backend, return_lse=False)
+        out, _, used = _sliding_window_1d_attention(q, k, v, window_radius, backend, return_lse=False)
+        if stats_out is not None:
+            stats_out["last_backend"] = used
         return out
 
     n_vis = h_tok * w_tok
@@ -307,24 +307,22 @@ def c2s_image_sparse_attention(
         qi_p = _permute_2d_col_major(q_img, h_tok, w_tok)
         ki_p = _permute_2d_col_major(k_img, h_tok, w_tok)
         vi_p = _permute_2d_col_major(v_img, h_tok, w_tok)
-        out_local_p, lse_local_p = _sliding_window_1d_attention(
+        out_local_p, lse_local_p, used = _sliding_window_1d_attention(
             qi_p, ki_p, vi_p, window_radius, backend, return_lse=True
         )
         out_local = _unpermute_2d_col_major(out_local_p, h_tok, w_tok)
         lse_local = _unpermute_2d_col_major(lse_local_p, h_tok, w_tok)
     else:
-        out_local, lse_local = _sliding_window_1d_attention(
+        out_local, lse_local, used = _sliding_window_1d_attention(
             q_img, k_img, v_img, window_radius, backend, return_lse=True
         )
 
+    if stats_out is not None:
+        stats_out["last_backend"] = f"{used}+lse"
     out_img_cond, lse_img_cond = _sdpa_with_lse(q_img, k_cond, v_cond)
     out_img = _merge_attention_lse(out_local, lse_local, out_img_cond, lse_img_cond, q.dtype)
     return _join_vis_cond(out_img, out_cond, cond_pos)
 
-
-# ---------------------------------------------------------------------------
-# 3D Video Sparse Attention: 3D Neighborhood Attention (Sec. B.3)
-# ---------------------------------------------------------------------------
 
 def _to_odd_kernel(val: int, max_val: int) -> int:
     val = max(1, min(val, max_val))
@@ -346,22 +344,22 @@ def _video_3d_local_attention(
     win_sp: int,
     backend: str,
     return_lse: bool = False,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], str]:
     B, nh, L, D = q.shape
     if win_tm >= t_tok and win_sp >= h_tok and win_sp >= w_tok:
         if return_lse:
             out, lse = _sdpa_with_lse(q, k, v)
-            return out.to(q.dtype), lse
-        return F.scaled_dot_product_attention(q, k, v), None
+            return out.to(q.dtype), lse, "dense_sdpa"
+        return F.scaled_dot_product_attention(q, k, v), None, "dense_sdpa"
 
-    use_natten = (
+    can_natten = (
         HAS_NATTEN_3D
         and q.is_cuda
-        and not return_lse
         and backend in ("auto", "natten")
+        and (not return_lse or HAS_NATTEN_3D_LSE)
     )
 
-    if use_natten:
+    if can_natten:
         kt = _to_odd_kernel(win_tm, t_tok)
         kh = _to_odd_kernel(win_sp, h_tok)
         kw = _to_odd_kernel(win_sp, w_tok)
@@ -369,15 +367,21 @@ def _video_3d_local_attention(
             q5 = q.permute(0, 2, 1, 3).reshape(B, t_tok, h_tok, w_tok, nh, D).contiguous()
             k5 = k.permute(0, 2, 1, 3).reshape(B, t_tok, h_tok, w_tok, nh, D).contiguous()
             v5 = v.permute(0, 2, 1, 3).reshape(B, t_tok, h_tok, w_tok, nh, D).contiguous()
+            if return_lse:
+                out5, lse5 = _na3d(q5, k5, v5, kernel_size=(kt, kh, kw), return_lse=True)
+                out = out5.reshape(B, L, nh, D).permute(0, 2, 1, 3).contiguous()
+                lse = lse5.reshape(B, L, nh, 1).permute(0, 2, 1, 3).contiguous()
+                return out, lse, "natten_na3d_lse"
             out5 = _na3d(q5, k5, v5, kernel_size=(kt, kh, kw))
             out = out5.reshape(B, L, nh, D).permute(0, 2, 1, 3).contiguous()
-            return out, None
+            return out, None, "natten_na3d"
         except Exception:
             pass
 
-    return _chunked_3d_window_sdpa(
+    out, lse = _chunked_3d_window_sdpa(
         q, k, v, t_tok, h_tok, w_tok, win_tm, win_sp, return_lse=return_lse
     )
+    return out, lse, "chunked_sdpa_3d"
 
 
 def _chunked_3d_window_sdpa(
@@ -458,15 +462,18 @@ def c2s_video_sparse_attention(
     win_sp: int,
     backend: str = "auto",
     cond_pos: str = "prefix",
+    stats_out: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
     """
-    3D video C2S sparse attention with optional condition tokens
-    (prefix `[text, video]` or suffix `[video, audio, text, ref]` for MiniMax H3).
+    3D video C2S sparse attention with prefix (`[text, keyframes, refs, audio, video-last]`)
+    or suffix condition tokens.
     """
     if n_cond == 0:
-        out, _ = _video_3d_local_attention(
+        out, _, used = _video_3d_local_attention(
             q, k, v, t_tok, h_tok, w_tok, win_tm, win_sp, backend, return_lse=False
         )
+        if stats_out is not None:
+            stats_out["last_backend"] = used
         return out
 
     n_vis = t_tok * h_tok * w_tok
@@ -474,19 +481,16 @@ def c2s_video_sparse_attention(
     k_vid, k_cond = _split_vis_cond(k, n_vis, n_cond, cond_pos)
     v_vid, v_cond = _split_vis_cond(v, n_vis, n_cond, cond_pos)
 
-    # All audio/text/ref conditioning tokens attend in full to every token
     out_cond = F.scaled_dot_product_attention(q_cond, k, v)
-    out_local, lse_local = _video_3d_local_attention(
+    out_local, lse_local, used = _video_3d_local_attention(
         q_vid, k_vid, v_vid, t_tok, h_tok, w_tok, win_tm, win_sp, backend, return_lse=True
     )
+    if stats_out is not None:
+        stats_out["last_backend"] = f"{used}+lse"
     out_vid_cond, lse_vid_cond = _sdpa_with_lse(q_vid, k_cond, v_cond)
     out_vid = _merge_attention_lse(out_local, lse_local, out_vid_cond, lse_vid_cond, q.dtype)
     return _join_vis_cond(out_vid, out_cond, cond_pos)
 
-
-# ---------------------------------------------------------------------------
-# ComfyUI Attention Override Hook
-# ---------------------------------------------------------------------------
 
 def make_c2s_attention_override(
     config: C2SConfig,
@@ -495,10 +499,10 @@ def make_c2s_attention_override(
 ) -> Callable:
     """Creates a ComfyUI-compatible `optimized_attention_override` callback."""
     def c2s_attention_override(original_func, *args, **kwargs):
-        # Fallback target if C2S defers (e.g., dense step, cross-attn, or VSA deferral)
         fallback = (lambda *a, **kw: prev_override(original_func, *a, **kw)) if prev_override is not None else original_func
 
         if not config.enable_sparse or config.vsa_mode == "coarse_only":
+            state_ref["last_backend"] = "disabled_fallback"
             return fallback(*args, **kwargs)
 
         q = args[0] if len(args) > 0 else kwargs.get("q")
@@ -542,9 +546,10 @@ def make_c2s_attention_override(
             return fallback(*args, **kwargs)
 
         t_tok, h_tok, w_tok, n_cond = grid
-        cond_pos = config.cond_token_position
-        if cond_pos == "auto":
-            cond_pos = "suffix" if is_h3 else "prefix"
+        # B2 fix: auto resolves to "prefix" for both FLUX/SD3 and MiniMax H3 (video always last)
+        cond_pos = "prefix" if config.cond_token_position == "auto" else config.cond_token_position
+        state_ref["last_n_cond"] = n_cond
+        state_ref["last_cond_pos"] = cond_pos
 
         if full_latent_shape is not None and len(full_latent_shape) == len(latent_shape):
             is_vid = len(latent_shape) == 5
@@ -572,9 +577,11 @@ def make_c2s_attention_override(
             full_w_tok=full_w_tok,
             config=config,
         )
+        state_ref["last_window"] = (win_tm, win_sp)
 
         if t_tok <= 1:
             if win_sp >= max(h_tok, w_tok):
+                state_ref["last_backend"] = "dense_full_win"
                 return fallback(*args, **kwargs)
             out_bhld = c2s_image_sparse_attention(
                 q_bhld, k_bhld, v_bhld,
@@ -582,9 +589,11 @@ def make_c2s_attention_override(
                 win_sp=win_sp, step_idx=step_idx,
                 backend=config.attention_backend,
                 cond_pos=cond_pos,
+                stats_out=state_ref,
             )
         else:
             if win_tm >= t_tok and win_sp >= h_tok and win_sp >= w_tok:
+                state_ref["last_backend"] = "dense_full_win"
                 return fallback(*args, **kwargs)
             out_bhld = c2s_video_sparse_attention(
                 q_bhld, k_bhld, v_bhld,
@@ -592,6 +601,7 @@ def make_c2s_attention_override(
                 win_tm=win_tm, win_sp=win_sp,
                 backend=config.attention_backend,
                 cond_pos=cond_pos,
+                stats_out=state_ref,
             )
 
         if skip_output_reshape:
