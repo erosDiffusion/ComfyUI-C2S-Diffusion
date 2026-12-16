@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-c2s-diffusion"
+description = "Training-free Coarse-to-Sparse (C2S) Diffusion for ComfyUI with MiniMax H3 / FastH3, WAN 2.2, and FLUX support (arXiv:2612.10446)."
+version = "1.1.0"
+license = { text = "MIT" }
+dependencies = ["torch>=2.1.0", "tqdm>=4.65.0"]
+
+[project.urls]
+Repository = "https://weiweiwu007.github.io/c2s/"
+
+[tool.comfy]
+PublisherId = "c2s-diffusion"
+DisplayName = "Coarse-to-Sparse (C2S) Diffusion"
+Icon = ""

@@ -1,0 +1,5 @@
+torch>=2.1.0
+tqdm>=4.65.0
+# Optional high-speed kernels (Sec. B.3):
+# flash-attn>=2.5.0    # Recommended for 2D image alternating 1D sliding-window attention
+# natten>=0.17.0       # Recommended for 3D video neighborhood attention (NA3D)
