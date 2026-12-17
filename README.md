@@ -16,7 +16,11 @@ closed form from the model's power spectrum (two hyperparameters: δ, η).
 
 ## Example output
 
-https://github.com/user-attachments/assets/e9742bd0-576e-4733-826f-a3d4921bbf8f
+
+
+https://github.com/user-attachments/assets/0cdb7d34-810b-437d-86da-0f676d0e52bc
+
+
 
 FastH3 **OmniRef 8-Step** + C2S — 1920×1088 (2.0 MP), 124 frames @ 24 fps, 8 steps,
 seed `87810657189914` — generated with the shipped workflow on an RTX 5090.
