@@ -115,6 +115,25 @@ FastH3 in ComfyUI (`FastVideo/FastVideo-FastH3-Comfy`) has several unique archit
   coarse stages safe under DMD-style 8-step distillation. Naive bilinear latent
   upsampling, by contrast, collapses distilled chains (≈4× excess LF noise energy).
 
+## Long Videos (10–30s), Samplers & Sigma Schedules
+
+### Tuning for Long Videos (RTX 5090 32 GB)
+
+| Duration | Resolution | C2S Preset | VSA `keep_percent` / `dense_blocks` | Preview (`taeh3`) |
+|---|---|---|---|---|
+| **3–5 s** | 1.0–2.0 MP | `Quality` or `Balanced` | `10%` / `"0"` | On |
+| **10–15 s** | 1.0–1.5 MP (or 2 MP) | `Balanced` | `7–8%` / `""` (at 2 MP) | Optional |
+| **20–30 s** | 0.5–1.0 MP | `Fast` or `Balanced` | `5–6%` / `""` | Bypass |
+
+- **`BlockSparseAttention` (VSA):** Block `0` runs dense (`O(N²)`) when `dense_blocks="0"`; clearing `dense_blocks=""` on 12–30s high-res clips avoids a major attention time & VRAM spike. At 10–30s you can lower `keep_percent` to `5–8%` (each query still attends to more tokens than `10%` at 5s).
+- **Keep `ref_image_size = "match"`** on `MiniMaxH3ReferenceToVideo` (never `"max"` on long clips), keep **`min_temporal_scale = 1.0`** and **`vsa_mode = "auto_defer"`** (preserves ComfyUI's 4K-token chunked QKV producer), and use `minimax_h3_video_vae_int8_convrot.safetensors` (`MiniMaxH3VideoVAE` natively runs temporally chunked windowed decoding; watch system RAM on 20–30s @ 2 MP since decoded float32 RGB frames reach ~18 GB).
+- **Trained duration:** MiniMax H3's trained single-shot range is ~124–362 frames (~5–15s); for 20–30s consider `0.5–1.0 MP` or chaining shots with `MiniMaxH3ImageToVideo` / `MiniMaxH3AddGuide`.
+
+### Samplers & Sigma Schedule
+
+- **Best sigma schedule for FastH3 OmniRef (PDD-32):** **`BasicScheduler` → `simple`** (or `sgm_uniform`) with **`MiniMaxH3SigmaShift(12, 3)`** and step counts dividing 32 (**`4`, `8`, `16`, `32`**). FastH3 OmniRef's 32-head PDD output layer (`FinalLayer._pdd_head`) is distilled on the exact uniform base grid `k / 32` under `shift = 12.0`; `simple` lands directly on those knots with zero head-snapping error, whereas warped schedulers (`beta`, `karras`, `exponential`) bunch/skip PDD heads unevenly.
+- **Samplers:** **`euler`** is mathematically optimal for PDD-32 (`_pdd_head` already outputs the exact `dt`-weighted velocity integral over `[sigma_i → sigma_{i+1}]`). **`res_multistep`** (already built into `C2S Progressive Sampler` with automatic history reset across C2S expansions) shines on **non-PDD** dense `MiniMax H3 Base` or DMD2 `FastH3 V2`. Mid-step 2nd-order solvers (`heun`, `res_2s`) cost 2× NFE/step and misalign PDD-32's `argmin` head lookup (useful only on dense `pdd_steps=1` base models).
+
 ## TL;DR — Porting & MiniMax H3 / ComfyUI 0.49 Adaptations
 
 Porting C2S from the paper's reference setting to live **ComfyUI 0.49 + MiniMax H3 / FastH3** (1080p audio-video, OmniRef, 8-step PDD-32 distillation, VSA) required several non-trivial architectural adaptations:
