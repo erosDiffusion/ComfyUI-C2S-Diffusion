@@ -448,6 +448,67 @@ def main():
     )
     print(f"[PASS] B12 (Orthonormal DCT-II: shift={shift_px:.6f}px, border_ringing={ramp_err:.5f}, temporal_leak={frame1_diff:.1e}, noise_std={rem_noise.std().item():.4f})")
 
+    # 9d. Regression check B14: New 1-NFE solvers (er_sde, gradient_estimation, dpmpp_2m) with C2S coarse expansion
+    for solver_name in ("er_sde", "gradient_estimation", "dpmpp_2m"):
+        m_s = DummyH3()
+        out_s1 = sample_c2s(
+            m_s, MockNestedTensor([vid.clone(), aud.clone()]), sigs_12,
+            extra_args={"denoise_mask": None, "seed": 777},
+            disable=True, c2s_config=cfg_omni, ode_solver=solver_name,
+            er_sde_noise=1.0, er_sde_max_stage=3, ge_gamma=2.0,
+        )
+        ov, oa = out_s1.unbind()
+        assert ov.shape == vid.shape and oa.shape == aud.shape, f"B14 FAILED ({solver_name}): shape mismatch"
+        assert torch.isfinite(ov).all() and torch.isfinite(oa).all(), f"B14 FAILED ({solver_name}): NaN/Inf!"
+        assert m_s.vid_shapes[0] == (1, 24, 10, 24, 42) and m_s.vid_shapes[-1] == (1, 24, 10, 48, 84)
+        # Verify exact reproducibility on same seed for stochastic er_sde
+        if solver_name == "er_sde":
+            m_s2 = DummyH3()
+            out_s2 = sample_c2s(
+                m_s2, MockNestedTensor([vid.clone(), aud.clone()]), sigs_12,
+                extra_args={"denoise_mask": None, "seed": 777},
+                disable=True, c2s_config=cfg_omni, ode_solver="er_sde",
+                er_sde_noise=1.0, er_sde_max_stage=3,
+            )
+            assert torch.equal(ov, out_s2.unbind()[0]), "B14 FAILED: er_sde not deterministic for same seed!"
+    print("[PASS] B14 (er_sde, gradient_estimation, dpmpp_2m verified with C2S coarse expansion & seed reproducibility)")
+
+    # 9e. Regression check B15: C2SPDD32SchedulerNode exact-knot landing on ComfyUI pdd_grid(32, 12.0) + er_sde taper
+    from ComfyUI_C2S_Diffusion.c2s.schedule import build_pdd32_sigmas
+    from ComfyUI_C2S_Diffusion.nodes import C2SPDD32SchedulerNode
+    pdd_node = C2SPDD32SchedulerNode()
+    pdd32_ref = [float((12.0 * (k / 32.0)) / (1.0 + 11.0 * (k / 32.0))) for k in range(32, -1, -1)]
+    for mode in ("pdd32_detail_tail", "pdd32_extra_coarse", "pdd32_uniform"):
+        for st in (4, 6, 8, 10, 12, 16):
+            sigs_m, knots = build_pdd32_sigmas(st, shift=12.0, mode=mode, pdd_steps=32, denoise=1.0)
+            assert len(sigs_m) == st + 1 and knots is not None and len(knots) == st + 1
+            assert all(sigs_m[j] > sigs_m[j + 1] for j in range(st)), f"B15 FAILED: non-monotonic {mode}/{st}"
+            max_snap_err = max(min(abs(float(s) - g) for g in pdd32_ref) for s in sigs_m)
+            assert max_snap_err < 1e-6, f"B15 FAILED: {mode}/{st} off PDD-32 grid by {max_snap_err}"
+    # Verify denoise < 1.0 & dense_flow_beta
+    sigs_v2v, _ = build_pdd32_sigmas(4, shift=12.0, mode="pdd32_detail_tail", pdd_steps=32, denoise=0.5)
+    assert len(sigs_v2v) == 5 and float(sigs_v2v[0]) < 1.0 and float(sigs_v2v[-1]) == 0.0
+    sigs_dense, _ = build_pdd32_sigmas(25, shift=12.0, mode="dense_flow_beta")
+    assert len(sigs_dense) == 26 and all(sigs_dense[j] > sigs_dense[j + 1] for j in range(25))
+    # Verify er_sde_noise_end taper executes cleanly and differs from constant s_noise
+    m_t1, m_t2 = DummyH3(), DummyH3()
+    o_const = sample_c2s(
+        m_t1, MockNestedTensor([vid.clone(), aud.clone()]), sigs_12,
+        extra_args={"denoise_mask": None, "seed": 777}, disable=True,
+        c2s_config=cfg_omni, ode_solver="er_sde", er_sde_noise=0.8, er_sde_noise_end=-1.0, er_sde_max_stage=2,
+    )
+    o_taper = sample_c2s(
+        m_t2, MockNestedTensor([vid.clone(), aud.clone()]), sigs_12,
+        extra_args={"denoise_mask": None, "seed": 777}, disable=True,
+        c2s_config=cfg_omni, ode_solver="er_sde", er_sde_noise=0.8, er_sde_noise_end=0.0, er_sde_max_stage=2,
+    )
+    assert torch.isfinite(o_taper.unbind()[0]).all() and not torch.equal(o_const.unbind()[0], o_taper.unbind()[0])
+    # Verify node auto-reads shift from model_options
+    dummy_m = type("DM", (), {"model_options": {"transformer_options": {"minimax_h3_sigma_shift_video": 12.0}}})()
+    (node_sigs,) = pdd_node.get_sigmas(dummy_m, "pdd32_detail_tail", 8)
+    assert len(node_sigs) == 9 and abs(float(node_sigs[-2]) - 12.0 * (2 / 32) / (1 + 11 * (2 / 32))) < 1e-6
+    print("[PASS] B15 (C2SPDD32SchedulerNode exact PDD-32 knots across 4-16 steps + denoise + er_sde noise taper)")
+
     # 10. Print FastH3 8-step schedules
     print("\n--- FastH3 OmniRef 8-Step Schedule (768x1344, Shift=12.0) ---")
     print(preview_node.preview(cfg_omni, 1344, 768, 37, 8, 12.0, 16, 2)[0])

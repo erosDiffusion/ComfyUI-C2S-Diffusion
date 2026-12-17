@@ -17,7 +17,9 @@ from .c2s.schedule import (
     C2SConfig,
     LEGACY_PRESET_ALIASES,
     MODEL_PRESETS,
+    PDD32_SCHEDULE_MODES,
     SPECTRUM_PRESETS,
+    build_pdd32_sigmas,
     build_resolution_schedule,
     compute_sparse_window,
     fit_power_spectrum_from_latents,
@@ -835,8 +837,11 @@ class C2SModelPatcher:
 class C2SSamplerNode:
     DESCRIPTION = (
         "Custom ComfyUI SAMPLER implementing Coarse-to-Sparse (C2S) progressive-resolution sampling "
-        "with Orthonormal DCT-II spectral downsampling, spectral noise expansion, and timestep alignment. "
-        "Supports 4D images, 5D videos, NestedTensor AV latents, and ComfyUI 0.49+ flat-packed MiniMax H3 latents."
+        "with Orthonormal DCT-II spectral downsampling, seeded spectral noise expansion, and timestep alignment. "
+        "Includes 1-NFE solvers (euler, er_sde with optional late-step noise taper, gradient_estimation, dpmpp_2m, "
+        "res_multistep) plus 2-NFE heun. Multistep solvers auto-reset history across resolution expansions — "
+        "pair er_sde / dpmpp_2m / gradient_estimation with Quality or Balanced presets so Stage 2+ runs at full res "
+        "(recommended for 6-8 step FastH3: er_sde with er_sde_noise=0.7-0.85, er_sde_noise_end=0.0, er_sde_max_stage=2)."
     )
 
     @classmethod
@@ -850,18 +855,80 @@ class C2SSamplerNode:
                     },
                 ),
                 "ode_solver": (
-                    ["euler", "res_multistep", "heun"],
+                    ["euler", "er_sde", "gradient_estimation", "dpmpp_2m", "res_multistep", "heun"],
                     {
                         "default": "euler",
                         "tooltip": (
-                            "Flow-matching ODE integrator: "
-                            "'euler' (1 NFE/step, recommended for FastH3 OmniRef 8-Step and FLUX); "
-                            "'res_multistep' (1 NFE/step, recommended for FastH3 8-Step V2, auto-resets history on resolution jumps); "
-                            "'heun' (2 NFE/step, 2nd-order higher accuracy, ~2x slower)."
+                            "C2S progressive-resolution solver (all multistep solvers auto-reset history on resolution expansions):\n"
+                            "- 'euler' (1 NFE/step): cleanest & mathematically exact for FastH3 OmniRef PDD-32.\n"
+                            "- 'er_sde' (1 NFE/step): Extended Reverse-Time SDE — richer fine texture (skin/hair/foliage) with exact PDD-32 knots.\n"
+                            "- 'gradient_estimation' (1 NFE/step): deterministic crisp detail boost over euler, zero flicker.\n"
+                            "- 'dpmpp_2m' (1 NFE/step): 2nd-order deterministic log-SNR multistep, smooth motion.\n"
+                            "- 'res_multistep' (1 NFE/step): exponential-integrator multistep (great for dense MiniMax H3 Base / FastH3 V2).\n"
+                            "- 'heun' (2 NFE/step): 2nd-order RK (~2x slower; for dense base models, avoid on PDD-32)."
                         ),
                     },
                 ),
-            }
+            },
+            "optional": {
+                "er_sde_noise": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 2.0,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": (
+                            "[er_sde only] Reverse-time SDE noise scale (s_noise) at the start of sampling. "
+                            "1.0 = standard ER-SDE; 0.5-0.85 = subtler texture with steadier static backgrounds; 0.0 = deterministic."
+                        ),
+                    },
+                ),
+                "er_sde_noise_end": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 2.0,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": (
+                            "[er_sde only] Optional end-of-trajectory SDE noise scale (linearly tapered from er_sde_noise "
+                            "down to this value by the penultimate step). Leave at -1.0 for constant er_sde_noise; "
+                            "set to 0.0 (with er_sde_noise=0.7-1.0) to keep rich early/mid texture while locking in crisp, grain-free final frames."
+                        ),
+                    },
+                ),
+                "er_sde_max_stage": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 1,
+                        "max": 3,
+                        "step": 1,
+                        "advanced": True,
+                        "tooltip": (
+                            "[er_sde only] Maximum multistep order (1, 2, or 3). "
+                            "2 is recommended for 8-step FastH3 PDD-32 (avoids overshoot); 3 is great for 20-30 step dense MiniMax H3 Base."
+                        ),
+                    },
+                ),
+                "ge_gamma": (
+                    "FLOAT",
+                    {
+                        "default": 2.0,
+                        "min": 1.0,
+                        "max": 3.0,
+                        "step": 0.1,
+                        "advanced": True,
+                        "tooltip": (
+                            "[gradient_estimation only] Gradient extrapolation factor gamma. "
+                            "2.0 = standard ComfyUI default; 1.0 = falls back to plain Euler."
+                        ),
+                    },
+                ),
+            },
         }
 
     RETURN_TYPES = ("SAMPLER",)
@@ -870,8 +937,24 @@ class C2SSamplerNode:
     FUNCTION = "get_sampler"
     CATEGORY = "sampling/C2S Diffusion"
 
-    def get_sampler(self, c2s_config: C2SConfig, ode_solver: str):
-        sampler_fn = partial(sample_c2s, c2s_config=c2s_config, ode_solver=ode_solver)
+    def get_sampler(
+        self,
+        c2s_config: C2SConfig,
+        ode_solver: str,
+        er_sde_noise: float = 1.0,
+        er_sde_noise_end: float = -1.0,
+        er_sde_max_stage: int = 2,
+        ge_gamma: float = 2.0,
+    ):
+        sampler_fn = partial(
+            sample_c2s,
+            c2s_config=c2s_config,
+            ode_solver=ode_solver,
+            er_sde_noise=er_sde_noise,
+            er_sde_noise_end=er_sde_noise_end,
+            er_sde_max_stage=er_sde_max_stage,
+            ge_gamma=ge_gamma,
+        )
         if HAS_COMFY:
             sampler = comfy.samplers.KSAMPLER(sampler_fn)
         else:
@@ -1065,10 +1148,155 @@ class C2SSchedulePreview:
         return ("\n".join(lines),)
 
 
+class C2SPDD32SchedulerNode:
+    DESCRIPTION = (
+        "Optional drop-in replacement for BasicScheduler that emits exact integer-knot SIGMAS on MiniMax H3's "
+        "32-step PDD grid (zero head-snapping error in FinalLayer._pdd_head, preventing color shift/dt mismatch) "
+        "or a smooth S-curved flow schedule (dense_flow_beta) for non-PDD dense MiniMax H3 Base (15-50 steps). "
+        "Auto-reads shift_video from ModelSamplingMiniMaxH3 and pdd_steps from the model. "
+        "Recommended with C2S + er_sde/euler: 'pdd32_detail_tail' (shrinks the final jump from 0.632->0 to 0.444->0 "
+        "at 8 steps, and 0.706->0 to 0.554->0 at 6 steps) or 'pdd32_extra_coarse' for fast-motion 8-10 step runs."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": (
+                    "MODEL",
+                    {
+                        "tooltip": (
+                            "Patched MiniMax H3 / FastH3 model (reads shift_video from ModelSamplingMiniMaxH3 "
+                            "and pdd_steps from the model's FinalLayer automatically)."
+                        ),
+                    },
+                ),
+                "schedule_mode": (
+                    PDD32_SCHEDULE_MODES,
+                    {
+                        "default": "pdd32_detail_tail",
+                        "tooltip": (
+                            "Exact-knot sigma schedule tailored for C2S + MiniMax H3:\n"
+                            "- 'pdd32_detail_tail': exact PDD-32 knots with a tighter final jump (e.g. 0.444->0 at 8 steps, 0.554->0 at 6 steps); ideal with er_sde / euler.\n"
+                            "- 'pdd32_extra_coarse': exact PDD-32 knots packing extra cheap coarse steps early for fast motion + clean detail tail (great at 8-10 steps).\n"
+                            "- 'pdd32_uniform': uniform exact PDD-32 knots (matches BasicScheduler 'simple' at 4/8/16/32 steps).\n"
+                            "- 'dense_flow_beta': smooth S-curved flow schedule for non-PDD dense MiniMax H3 Base (15-50 steps)."
+                        ),
+                    },
+                ),
+                "steps": (
+                    "INT",
+                    {
+                        "default": 8,
+                        "min": 1,
+                        "max": 100,
+                        "step": 1,
+                        "tooltip": "Number of sampling steps (4, 6, 8, 10, 12, 16 for FastH3 PDD-32; 15-50 for dense base H3).",
+                    },
+                ),
+            },
+            "optional": {
+                "denoise": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.01,
+                        "advanced": True,
+                        "tooltip": "Denoising strength (1.0 = full generation from noise; <1.0 slices the tail of the schedule for V2V/refinement).",
+                    },
+                ),
+                "shift_override": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 100.0,
+                        "step": 0.1,
+                        "advanced": True,
+                        "tooltip": "Optional manual flow shift override. Leave at 0.0 to read shift_video automatically from ModelSamplingMiniMaxH3 (default 12.0).",
+                    },
+                ),
+                "pdd_steps_override": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 128,
+                        "step": 1,
+                        "advanced": True,
+                        "tooltip": "Optional PDD grid size override. Leave at 0 to auto-detect from model.final_layer.pdd_steps (32 for FastH3 OmniRef).",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("SIGMAS",)
+    RETURN_NAMES = ("sigmas",)
+    OUTPUT_TOOLTIPS = ("Exact-knot PDD-32 / flow SIGMAS tensor to wire into SamplerCustomAdvanced.",)
+    FUNCTION = "get_sigmas"
+    CATEGORY = "sampling/C2S Diffusion"
+
+    def get_sigmas(
+        self,
+        model: Any,
+        schedule_mode: str,
+        steps: int,
+        denoise: float = 1.0,
+        shift_override: float = 0.0,
+        pdd_steps_override: int = 0,
+    ):
+        # 1. Resolve flow shift from ModelSamplingMiniMaxH3 / model_sampling
+        shift = float(shift_override) if shift_override > 0.0 else 0.0
+        if shift <= 0.0:
+            try:
+                topts = getattr(model, "model_options", {}).get("transformer_options", {})
+                if "minimax_h3_sigma_shift_video" in topts:
+                    shift = float(topts["minimax_h3_sigma_shift_video"])
+            except Exception:
+                pass
+        if shift <= 0.0:
+            try:
+                ms = model.get_model_object("model_sampling") if hasattr(model, "get_model_object") else None
+                if ms is not None and hasattr(ms, "shift"):
+                    shift = float(ms.shift)
+            except Exception:
+                pass
+        if shift <= 0.0:
+            shift = 12.0
+
+        # 2. Resolve PDD grid size from model.final_layer.pdd_steps (defaults to 32)
+        pdd_steps = int(pdd_steps_override) if pdd_steps_override > 0 else 0
+        if pdd_steps <= 0:
+            try:
+                inner = getattr(model, "model", model)
+                dm = getattr(inner, "diffusion_model", inner)
+                fl = getattr(dm, "final_layer", None)
+                if fl is not None and hasattr(fl, "pdd_steps"):
+                    n = int(fl.pdd_steps)
+                    if n > 1:
+                        pdd_steps = n
+            except Exception:
+                pass
+        if pdd_steps <= 0:
+            pdd_steps = 32
+
+        sigmas, _ = build_pdd32_sigmas(
+            steps=steps,
+            shift=shift,
+            mode=schedule_mode,
+            pdd_steps=pdd_steps,
+            denoise=denoise,
+        )
+        return (sigmas,)
+
+
 NODE_CLASS_MAPPINGS = {
     "C2SConfigNode": C2SConfigNode,
     "C2SModelPatcher": C2SModelPatcher,
     "C2SSamplerNode": C2SSamplerNode,
+    "C2SPDD32SchedulerNode": C2SPDD32SchedulerNode,
     "C2SPowerSpectrumFit": C2SPowerSpectrumFit,
     "C2SSchedulePreview": C2SSchedulePreview,
 }
@@ -1077,6 +1305,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "C2SConfigNode": "C2S Schedule Config",
     "C2SModelPatcher": "C2S Apply Sparse Attention (Model)",
     "C2SSamplerNode": "C2S Progressive Sampler",
+    "C2SPDD32SchedulerNode": "C2S PDD-32 / Flow Scheduler",
     "C2SPowerSpectrumFit": "C2S Fit Power Spectrum (Latent)",
     "C2SSchedulePreview": "C2S Schedule Preview",
 }

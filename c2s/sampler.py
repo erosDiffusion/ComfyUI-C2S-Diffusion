@@ -329,6 +329,201 @@ def _res_multistep_step(
     return exp_neg_h * x + w_d * denoised + w_old * old_denoised
 
 
+def _apply_unary(a: Any, fn: Callable[[torch.Tensor], torch.Tensor]) -> Any:
+    if is_nested_latent(a):
+        return pack_nested_like(a, [fn(ta) for ta in a.unbind()])
+    return fn(a)
+
+
+def _apply_ternary(
+    a: Any,
+    b: Any,
+    c: Any,
+    fn: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+) -> Any:
+    if is_nested_latent(a):
+        ua = a.unbind()
+        ub = b.unbind() if is_nested_latent(b) else [b] * len(ua)
+        uc = c.unbind() if is_nested_latent(c) else [c] * len(ua)
+        return pack_nested_like(a, [fn(ta, tb, tc) for ta, tb, tc in zip(ua, ub, uc)])
+    return fn(a, b, c)
+
+
+def _randn_like_seeded(x: Any, seed: int) -> Any:
+    """Generate deterministic Gaussian noise matching `x` (plain tensor or NestedTensor)."""
+    def _gen(t: torch.Tensor, offset: int) -> torch.Tensor:
+        g = torch.Generator(device=t.device)
+        g.manual_seed((seed + offset * 1000003) & 0x7FFFFFFFFFFFFFFF)
+        return torch.randn(t.shape, dtype=t.dtype, device=t.device, generator=g)
+
+    if is_nested_latent(x):
+        return pack_nested_like(x, [_gen(t, idx) for idx, t in enumerate(x.unbind())])
+    return _gen(x, 0)
+
+
+def _is_const_flow_sampling(model: Any, max_sigma: float) -> bool:
+    """Detect whether the wrapped ComfyUI model uses CONST (Rectified Flow) sampling."""
+    try:
+        import comfy.model_sampling
+        for obj in _walk_model_chain(model):
+            if hasattr(obj, "get_model_object"):
+                ms = obj.get_model_object("model_sampling")
+                if ms is not None:
+                    return isinstance(ms, comfy.model_sampling.CONST)
+            ms = getattr(obj, "model_sampling", None)
+            if ms is not None:
+                return isinstance(ms, comfy.model_sampling.CONST)
+    except Exception:
+        pass
+    return max_sigma <= 1.05
+
+
+def _dpmpp_2m_step(
+    x: Any,
+    denoised: Any,
+    sigma_cur: float,
+    sigma_next: float,
+    old_denoised: Optional[Any],
+    old_sigma: Optional[float],
+) -> Any:
+    """DPM-Solver++(2M) (1 NFE/step, C2S expansion-safe)."""
+    if sigma_next <= 1e-6 or sigma_cur <= 1e-6:
+        return denoised
+
+    t_cur = -math.log(sigma_cur)
+    t_next = -math.log(sigma_next)
+    h = t_next - t_cur
+    c_x = sigma_next / sigma_cur
+    c_d = -math.expm1(-h)
+
+    if old_denoised is None or old_sigma is None or abs(h) < 1e-7:
+        return _apply_binary(x, denoised, lambda tx, td: c_x * tx + c_d * td)
+
+    t_old = -math.log(old_sigma)
+    h_last = t_cur - t_old
+    if abs(h_last) < 1e-7:
+        return _apply_binary(x, denoised, lambda tx, td: c_x * tx + c_d * td)
+
+    r = h_last / h
+    w_d = c_d * (1.0 + 1.0 / (2.0 * r))
+    w_old = -c_d / (2.0 * r)
+    return _apply_ternary(x, denoised, old_denoised, lambda tx, td, to: c_x * tx + w_d * td + w_old * to)
+
+
+def _gradient_estimation_step(
+    x: Any,
+    denoised: Any,
+    sigma_cur: float,
+    sigma_next: float,
+    old_d: Optional[Any],
+    ge_gamma: float = 2.0,
+) -> Tuple[Any, Any]:
+    """Gradient-Estimation deterministic solver (1 NFE/step, C2S expansion-safe)."""
+    d = _apply_binary(x, denoised, lambda tx, td: (tx - td) / sigma_cur)
+    if sigma_next <= 1e-6 or sigma_cur <= 1e-6:
+        return denoised, d
+    dt = sigma_next - sigma_cur
+    x_next = _apply_binary(x, d, lambda tx, td: tx + td * dt)
+    if old_d is not None and abs(ge_gamma - 1.0) > 1e-7:
+        scale = (ge_gamma - 1.0) * dt
+        x_next = _apply_ternary(x_next, d, old_d, lambda tx, td, to: tx + scale * (td - to))
+    return x_next, d
+
+
+def _er_sde_noise_scaler(lam: float) -> float:
+    return lam * (math.exp(lam ** 0.3) + 10.0)
+
+
+def _er_sde_step(
+    x: Any,
+    denoised: Any,
+    sigma_cur: float,
+    sigma_next: float,
+    is_const: bool,
+    old_denoised: Optional[Any],
+    old_denoised_d: Optional[Any],
+    old_er_lambda: Optional[float],
+    old_er_lambda_prev: Optional[float],
+    stage_used: int,
+    s_noise: float,
+    step_seed: int,
+) -> Tuple[Any, Optional[Any], float]:
+    """
+    Extended Reverse-Time SDE solver (VP/CONST ER-SDE-Solver-1/2/3, arXiv:2309.06169).
+    Uses float64 scalar coefficients to remain numerically stable at sigma=1.0 on CONST flow models.
+    """
+    if sigma_next <= 1e-6 or sigma_cur <= 1e-6:
+        return denoised, None, 0.0
+
+    if is_const:
+        sig_s = min(max(sigma_cur, 1e-6), 1.0 - 1e-4)
+        sig_t = min(max(sigma_next, 1e-6), 1.0 - 1e-4)
+        alpha_s = 1.0 - sig_s
+        alpha_t = 1.0 - sig_t
+        lam_s = sig_s / alpha_s
+        lam_t = sig_t / alpha_t
+    else:
+        alpha_s = 1.0
+        alpha_t = 1.0
+        lam_s = max(sigma_cur, 1e-6)
+        lam_t = max(sigma_next, 1e-6)
+
+    r_alpha = alpha_t / alpha_s
+    ns_s = _er_sde_noise_scaler(lam_s)
+    ns_t = _er_sde_noise_scaler(lam_t)
+    r = ns_t / max(ns_s, 1e-30)
+
+    # Stage 1
+    c_x = r_alpha * r
+    c_d = alpha_t * (1.0 - r)
+    x_next = _apply_binary(x, denoised, lambda tx, td: c_x * tx + c_d * td)
+
+    new_denoised_d: Optional[Any] = None
+    if stage_used >= 2 and old_denoised is not None and old_er_lambda is not None and abs(lam_s - old_er_lambda) > 1e-9:
+        dt_lam = lam_t - lam_s
+        n_pts = 200
+        step_lam = -dt_lam / float(n_pts)
+        s_int = 0.0
+        s_u_int = 0.0
+        for k in range(n_pts):
+            lp = lam_t + k * step_lam
+            sp = _er_sde_noise_scaler(max(lp, 1e-12))
+            inv_sp = 1.0 / sp
+            s_int += inv_sp
+            s_u_int += (lp - lam_s) * inv_sp
+        s_int *= step_lam
+        s_u_int *= step_lam
+
+        inv_dlam = 1.0 / (lam_s - old_er_lambda)
+        new_denoised_d = _apply_binary(denoised, old_denoised, lambda td, to: (td - to) * inv_dlam)
+        c2 = alpha_t * (dt_lam + s_int * ns_t)
+        x_next = _apply_binary(x_next, new_denoised_d, lambda tx, tdd: tx + c2 * tdd)
+
+        if (
+            stage_used >= 3
+            and old_denoised_d is not None
+            and old_er_lambda_prev is not None
+            and abs(lam_s - old_er_lambda_prev) > 1e-9
+        ):
+            inv_dlam2 = 2.0 / (lam_s - old_er_lambda_prev)
+            c3 = alpha_t * (0.5 * dt_lam * dt_lam + s_u_int * ns_t)
+            x_next = _apply_ternary(
+                x_next,
+                new_denoised_d,
+                old_denoised_d,
+                lambda tx, tdd, todd: tx + (c3 * inv_dlam2) * (tdd - todd),
+            )
+
+    if s_noise > 0.0:
+        var = lam_t * lam_t - (lam_s * r) ** 2
+        if var > 0.0:
+            noise_coeff = alpha_t * s_noise * math.sqrt(var)
+            eps = _randn_like_seeded(x_next, step_seed)
+            x_next = _apply_binary(x_next, eps, lambda tx, te: tx + noise_coeff * te)
+
+    return x_next, new_denoised_d, lam_s
+
+
 def _upsample_packed_for_preview(
     x_flat: torch.Tensor,
     cur_packed_shapes: List[Tuple[int, ...]],
@@ -353,6 +548,10 @@ def sample_c2s(
     disable: Optional[bool] = None,
     c2s_config: Optional[C2SConfig] = None,
     ode_solver: str = "euler",
+    er_sde_noise: float = 1.0,
+    er_sde_noise_end: float = -1.0,
+    er_sde_max_stage: int = 2,
+    ge_gamma: float = 2.0,
 ) -> Any:
     """
     ComfyUI-compatible C2S progressive-resolution flow-matching sampler.
@@ -453,7 +652,14 @@ def sample_c2s(
 
     s_in = ref_tensor.new_ones([B])
     old_denoised: Optional[Any] = None
+    old_denoised_d: Optional[Any] = None
+    old_d: Optional[Any] = None
     old_sigma: Optional[float] = None
+    old_er_lambda: Optional[float] = None
+    old_er_lambda_prev: Optional[float] = None
+    er_stage_steps = 0
+    is_const_flow = _is_const_flow_sampling(model, max_sigma)
+    base_seed = int(extra_args.get("seed", 0) or 0)
 
     step_logs: List[Dict[str, Any]] = []
     full_vox = max(1, target_t * target_h * target_w)
@@ -490,6 +696,8 @@ def sample_c2s(
             expanded = False
             if allow_coarse and (step_t > cur_t or step_h > cur_h or step_w > cur_w):
                 t_before = t_cur
+                exp_gen = torch.Generator(device=ref_tensor.device)
+                exp_gen.manual_seed((base_seed + i * 10007 + 17) & 0x7FFFFFFFFFFFFFFF)
                 if is_flat_packed:
                     streams = unpack_flat_latent(x_cur, cur_packed_shapes)
                     streams[packed_vis_idx], t_aligned = spectral_noise_expansion(
@@ -499,12 +707,13 @@ def sample_c2s(
                         target_w=step_w,
                         t=t_cur,
                         use_timestep_alignment=config.use_timestep_alignment,
+                        generator=exp_gen,
                     )
                     if config.use_timestep_alignment and t_aligned > t_before + 1e-6:
                         for s_idx in range(len(streams)):
                             if s_idx != packed_vis_idx:
                                 streams[s_idx] = align_flow_stream_timestep(
-                                    streams[s_idx], t_old=t_before, t_new=t_aligned
+                                    streams[s_idx], t_old=t_before, t_new=t_aligned, generator=exp_gen
                                 )
                     x_cur, cur_packed_shapes = pack_flat_latent(streams)
                 else:
@@ -518,12 +727,13 @@ def sample_c2s(
                             target_w=step_w,
                             t=t_cur,
                             use_timestep_alignment=config.use_timestep_alignment,
+                            generator=exp_gen,
                         )
                         if config.use_timestep_alignment and t_aligned > t_before + 1e-6:
                             for s_idx in range(len(parts)):
                                 if s_idx != vis_idx_n:
                                     parts[s_idx] = align_flow_stream_timestep(
-                                        parts[s_idx], t_old=t_before, t_new=t_aligned
+                                        parts[s_idx], t_old=t_before, t_new=t_aligned, generator=exp_gen
                                     )
                         x_cur = pack_nested_like(x_cur, parts)
                     else:
@@ -534,10 +744,16 @@ def sample_c2s(
                             target_w=step_w,
                             t=t_cur,
                             use_timestep_alignment=config.use_timestep_alignment,
+                            generator=exp_gen,
                         )
                 expanded = True
                 old_denoised = None
+                old_denoised_d = None
+                old_d = None
                 old_sigma = None
+                old_er_lambda = None
+                old_er_lambda_prev = None
+                er_stage_steps = 0
                 if config.use_timestep_alignment:
                     scale_back = max_sigma if max_sigma > 1.05 else 1.0
                     sigma_model = sigma_cur.new_tensor(t_aligned * scale_back)
@@ -602,6 +818,43 @@ def sample_c2s(
                 )
                 old_denoised = denoised
                 old_sigma = sigma_val
+            elif ode_solver == "dpmpp_2m":
+                x_cur = _dpmpp_2m_step(
+                    x_cur, denoised, sigma_val, sigma_next_val, old_denoised, old_sigma
+                )
+                old_denoised = denoised
+                old_sigma = sigma_val
+            elif ode_solver == "gradient_estimation":
+                x_cur, old_d = _gradient_estimation_step(
+                    x_cur, denoised, sigma_val, sigma_next_val, old_d, ge_gamma=ge_gamma
+                )
+            elif ode_solver == "er_sde":
+                er_stage_steps += 1
+                stage_used = min(max(1, int(er_sde_max_stage)), er_stage_steps)
+                if er_sde_noise_end >= 0.0:
+                    denom = max(1, num_steps - 2)
+                    frac = min(1.0, i / float(denom))
+                    s_noise_cur = float(er_sde_noise) + (float(er_sde_noise_end) - float(er_sde_noise)) * frac
+                else:
+                    s_noise_cur = float(er_sde_noise)
+                x_cur, new_dd, cur_er_lam = _er_sde_step(
+                    x=x_cur,
+                    denoised=denoised,
+                    sigma_cur=sigma_val,
+                    sigma_next=sigma_next_val,
+                    is_const=is_const_flow,
+                    old_denoised=old_denoised,
+                    old_denoised_d=old_denoised_d,
+                    old_er_lambda=old_er_lambda,
+                    old_er_lambda_prev=old_er_lambda_prev,
+                    stage_used=stage_used,
+                    s_noise=s_noise_cur,
+                    step_seed=base_seed + i * 9973,
+                )
+                old_denoised = denoised
+                old_denoised_d = new_dd
+                old_er_lambda_prev = old_er_lambda
+                old_er_lambda = cur_er_lam
             else:
                 dt = sigma_next - sigma_model
                 d = _apply_binary(x_cur, denoised, lambda tx, td: (tx - td) / sigma_model)

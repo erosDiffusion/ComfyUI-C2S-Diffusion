@@ -532,3 +532,132 @@ def _log_log_fit(freqs: List[float], powers: List[float]) -> Tuple[float, float]
     beta = max(0.01, -slope)
     A = max(1e-3, math.exp(intercept))
     return A, beta
+
+
+# ---------------------------------------------------------------------------
+# Exact PDD-32 & Flow-Matching Sigma Schedules (for C2SPDD32SchedulerNode)
+# ---------------------------------------------------------------------------
+
+PDD32_SCHEDULE_MODES = [
+    "pdd32_detail_tail",
+    "pdd32_extra_coarse",
+    "pdd32_uniform",
+    "dense_flow_beta",
+]
+
+# Curated strictly-decreasing integer knot lists on MiniMax H3's 32-step PDD grid
+# (zero head-snapping error in FinalLayer._pdd_head).
+_PDD32_DETAIL_TAIL_KNOTS: Dict[int, List[int]] = {
+    4: [32, 23, 14, 6, 0],
+    6: [32, 26, 20, 14, 8, 3, 0],
+    8: [32, 27, 22, 17, 12, 8, 5, 2, 0],
+    10: [32, 28, 24, 20, 16, 12, 9, 6, 4, 2, 0],
+    12: [32, 28, 25, 22, 19, 16, 13, 10, 7, 5, 3, 1, 0],
+    16: [32, 29, 27, 24, 22, 19, 17, 15, 13, 11, 9, 7, 5, 3, 2, 1, 0],
+}
+
+_PDD32_EXTRA_COARSE_KNOTS: Dict[int, List[int]] = {
+    6: [32, 28, 24, 19, 13, 6, 0],
+    8: [32, 29, 26, 22, 18, 13, 8, 3, 0],
+    10: [32, 29, 26, 23, 20, 16, 12, 8, 5, 2, 0],
+    12: [32, 30, 28, 25, 22, 19, 16, 13, 10, 7, 4, 2, 0],
+}
+
+
+def _time_shift_flow(base_t: float, shift: float) -> float:
+    if base_t <= 0.0:
+        return 0.0
+    if base_t >= 1.0:
+        return 1.0
+    return (shift * base_t) / (1.0 + (shift - 1.0) * base_t)
+
+
+def _select_unique_pdd_knots(n: int, steps: int, mode: str) -> List[int]:
+    """Return `steps + 1` strictly decreasing integer knots from `n` down to `0`."""
+    steps = max(1, min(int(steps), int(n)))
+    if n == 32:
+        if mode == "pdd32_detail_tail" and steps in _PDD32_DETAIL_TAIL_KNOTS:
+            return list(_PDD32_DETAIL_TAIL_KNOTS[steps])
+        if mode == "pdd32_extra_coarse" and steps in _PDD32_EXTRA_COARSE_KNOTS:
+            return list(_PDD32_EXTRA_COARSE_KNOTS[steps])
+
+    raw: List[float] = []
+    for i in range(steps + 1):
+        u = i / float(steps)  # 0.0 -> 1.0
+        if mode == "pdd32_detail_tail":
+            # Mild concave warp: denser integer knots near k -> 0 (tighter final jump)
+            frac = 1.0 - (u ** 0.82)
+        elif mode == "pdd32_extra_coarse":
+            # Gentle S-curve: denser at both early coarse motion and late detail tail
+            s = 0.5 - 0.5 * math.cos(math.pi * u)
+            frac = 1.0 - (0.65 * u + 0.35 * s)
+        else:
+            frac = 1.0 - u
+        raw.append(frac * n)
+
+    knots = [int(round(v)) for v in raw]
+    knots[0] = n
+    knots[-1] = 0
+
+    # Enforce strict monotonicity k[0] > k[1] > ... > k[steps] = 0
+    for i in range(1, steps):
+        hi = knots[i - 1] - 1
+        lo = steps - i
+        knots[i] = max(lo, min(hi, knots[i]))
+    for i in range(steps - 1, 0, -1):
+        if knots[i] <= knots[i + 1]:
+            knots[i] = knots[i + 1] + 1
+    knots[0] = n
+    knots[-1] = 0
+    return knots
+
+
+def build_pdd32_sigmas(
+    steps: int,
+    shift: float = 12.0,
+    mode: str = "pdd32_detail_tail",
+    pdd_steps: int = 32,
+    denoise: float = 1.0,
+) -> Tuple[torch.Tensor, Optional[List[int]]]:
+    """
+    Build a ComfyUI `SIGMAS` 1D float32 tensor of length `steps + 1`.
+
+    - `pdd32_detail_tail`, `pdd32_extra_coarse`, `pdd32_uniform`: land strictly on
+      MiniMax H3's `pdd_grid(pdd_steps, shift)` integer knots (zero snapping error
+      in `FinalLayer._pdd_head`) whenever `total_steps <= pdd_steps`.
+    - `dense_flow_beta`: continuous S-curved flow schedule for non-PDD dense models
+      (e.g., MiniMax H3 Base at 15-50 steps).
+    """
+    steps = max(1, int(steps))
+    denoise = min(max(float(denoise), 1e-4), 1.0)
+    total_steps = steps if denoise >= 0.9999 else max(steps, int(round(steps / denoise)))
+    shift = max(0.01, float(shift))
+    pdd_steps = max(1, int(pdd_steps))
+
+    if mode != "dense_flow_beta" and total_steps <= pdd_steps:
+        knots = _select_unique_pdd_knots(pdd_steps, total_steps, mode)
+        sig_list = [_time_shift_flow(k / float(pdd_steps), shift) for k in knots]
+        if len(sig_list) > steps + 1:
+            sig_list = sig_list[-(steps + 1):]
+            knots = knots[-(steps + 1):]
+        return torch.tensor(sig_list, dtype=torch.float32), knots
+
+    # Continuous flow schedule (used by dense_flow_beta, or when total_steps > pdd_steps)
+    sig_list = []
+    for i in range(total_steps + 1):
+        u = i / float(total_steps)
+        if mode == "dense_flow_beta":
+            # Smooth symmetric S-curve concentrating steps at high-sigma motion and low-sigma detail
+            s = 0.5 - 0.5 * math.cos(math.pi * u)
+            base_t = 1.0 - (0.55 * u + 0.45 * s)
+        elif mode == "pdd32_detail_tail":
+            base_t = 1.0 - (u ** 0.82)
+        elif mode == "pdd32_extra_coarse":
+            s = 0.5 - 0.5 * math.cos(math.pi * u)
+            base_t = 1.0 - (0.65 * u + 0.35 * s)
+        else:
+            base_t = 1.0 - u
+        sig_list.append(_time_shift_flow(base_t, shift))
+    if len(sig_list) > steps + 1:
+        sig_list = sig_list[-(steps + 1):]
+    return torch.tensor(sig_list, dtype=torch.float32), None
