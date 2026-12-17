@@ -15,6 +15,7 @@ import torch
 
 from .c2s.schedule import (
     C2SConfig,
+    LEGACY_PRESET_ALIASES,
     MODEL_PRESETS,
     SPECTRUM_PRESETS,
     build_resolution_schedule,
@@ -252,54 +253,48 @@ class C2SConfigNode:
                 "preset": (
                     list(MODEL_PRESETS.keys()),
                     {
-                        "default": "FastH3 OmniRef 8-Step",
+                        "default": "FastH3 OmniRef 8-Step — Quality (4 full-res)",
                         "tooltip": (
-                            "Model family preset supplying calibrated power-law spectrum (A, beta), "
-                            "alignment, conditioning token layout, and default delta/eta schedule. "
-                            "Select 'Custom' or turn off use_preset_hyperparams to tune sliders manually."
-                        ),
-                    },
-                ),
-                "use_preset_hyperparams": (
-                    "BOOLEAN",
-                    {
-                        "default": True,
-                        "tooltip": (
-                            "When enabled (and preset != 'Custom'), uses the preset's calibrated delta, eta, "
-                            "min_spatial_scale, min_temporal_scale, and spatial_align. "
-                            "Disable this to override those sliders while keeping the preset's fitted spectrum."
+                            "Choose a ready-to-use FastH3 / MiniMax H3 schedule, or pick 'Custom (Manual Sliders)' to control delta/eta/scales manually:\n"
+                            "- Quality (4 full-res): ~1.53x faster at 1080p, cleanest static backgrounds (recommended).\n"
+                            "- Balanced (3 full-res): ~1.77x faster at 1080p.\n"
+                            "- Fast (2 full-res): ~2.00x faster at 1080p (best for drafts / 16-25 steps).\n"
+                            "- Ultra-Clean (0.65x floor): keeps coarse grid >= 700p (~1.46x faster).\n"
+                            "- Custom (Manual Sliders): unlocks the delta, eta, min_spatial_scale, and min_temporal_scale sliders below (keeps fitted H3 spectrum)."
                         ),
                     },
                 ),
                 "delta": (
                     "FLOAT",
                     {
-                        "default": 0.0003,
-                        "min": 0.00005,
+                        "default": 0.00006,
+                        "min": 0.00001,
                         "max": 0.99,
-                        "step": 0.0001,
+                        "step": 0.00002,
                         "round": 0.00001,
+                        "advanced": True,
                         "tooltip": (
+                            "[Used only when preset = 'Custom (Manual Sliders)'] "
                             "Spectral error tolerance (paper Eq. 5-7) controlling how long sampling stays coarse. "
-                            "Larger delta = more coarse steps (faster, less fine detail); "
-                            "smaller delta = switches to full resolution earlier (higher quality, slower). "
-                            "Active when use_preset_hyperparams is False or preset is Custom."
+                            "Smaller delta (0.00006-0.00015) = switches to full-res earlier (cleanest static backgrounds); "
+                            "larger delta (0.0003+) = stays coarse longer (faster, risk of static ghosting if > 0.0003 at 1080p)."
                         ),
                     },
                 ),
                 "eta": (
                     "FLOAT",
                     {
-                        "default": 0.30,
+                        "default": 0.25,
                         "min": 0.001,
                         "max": 0.99,
                         "step": 0.01,
                         "round": 0.001,
+                        "advanced": True,
                         "tooltip": (
+                            "[Used only when preset = 'Custom (Manual Sliders)'] "
                             "Attention uncertainty threshold (paper Eq. 10-12) controlling late-step sparse windows. "
                             "Smaller eta = wider/denser attention windows (higher quality, slower); "
-                            "larger eta = tighter/sparser windows (faster, more aggressive). "
-                            "Active when use_preset_hyperparams is False or preset is Custom."
+                            "larger eta = tighter/sparser windows (faster, more aggressive)."
                         ),
                     },
                 ),
@@ -310,7 +305,9 @@ class C2SConfigNode:
                         "min": 0.125,
                         "max": 1.0,
                         "step": 0.025,
+                        "advanced": True,
                         "tooltip": (
+                            "[Used only when preset = 'Custom (Manual Sliders)'] "
                             "Minimum spatial resolution scale at the coarsest step (0.5 = half H and W = 25% tokens). "
                             "Also sets the minimum spatial sparse attention window floor. "
                             "Set to 1.0 to disable spatial coarsening."
@@ -324,7 +321,9 @@ class C2SConfigNode:
                         "min": 0.25,
                         "max": 1.0,
                         "step": 0.05,
+                        "advanced": True,
                         "tooltip": (
+                            "[Used only when preset = 'Custom (Manual Sliders)'] "
                             "Minimum temporal resolution scale for video models (1.0 = full temporal frames, no temporal coarsening). "
                             "Keep at 1.0 for MiniMax H3 / FastH3 to preserve audio sync and the 17k+5 frame grid."
                         ),
@@ -334,6 +333,7 @@ class C2SConfigNode:
                     ["continuous", "discrete"],
                     {
                         "default": "continuous",
+                        "advanced": True,
                         "tooltip": (
                             "'continuous': grows latent resolution smoothly per step from the closed-form power-law schedule (default C2S). "
                             "'discrete': snaps to fixed scale tiers (e.g. 0.5 -> 0.75 -> 1.0) for fewer resolution transitions."
@@ -344,6 +344,7 @@ class C2SConfigNode:
                     "BOOLEAN",
                     {
                         "default": True,
+                        "advanced": True,
                         "tooltip": (
                             "Enable progressive coarse-to-fine latent resolution sampling (main source of speedup). "
                             "Turn off to run full resolution on every step (useful for A/B baseline comparisons)."
@@ -354,6 +355,7 @@ class C2SConfigNode:
                     "BOOLEAN",
                     {
                         "default": True,
+                        "advanced": True,
                         "tooltip": (
                             "Enable C2S late-step sparse attention when C2S installs its own attention override. "
                             "Ignored when vsa_mode defers attention to upstream BlockSparseAttention (VSA/Spark)."
@@ -364,6 +366,7 @@ class C2SConfigNode:
                     ["auto", "spark_attn", "flash_attn", "natten", "flex_attn", "sdpa"],
                     {
                         "default": "auto",
+                        "advanced": True,
                         "tooltip": (
                             "Kernel used when C2S runs its own sparse attention: "
                             "'auto' picks natten -> spark_attn (>=12k tokens) -> flex_attn -> sdpa; "
@@ -377,6 +380,7 @@ class C2SConfigNode:
                     ["auto_defer", "force_c2s_sparse", "coarse_only"],
                     {
                         "default": "auto_defer",
+                        "advanced": True,
                         "tooltip": (
                             "How C2S coexists with upstream ComfyUI BlockSparseAttention (VSA / Spark / Sol): "
                             "'auto_defer' (recommended for FastH3-VSA): keeps upstream VSA/Spark active and stacks C2S progressive coarse resolution on top; "
@@ -389,6 +393,7 @@ class C2SConfigNode:
                     "BOOLEAN",
                     {
                         "default": True,
+                        "advanced": True,
                         "tooltip": (
                             "Recalibrates the model timestep (and audio stream / PDD head interval on MiniMax H3) during "
                             "DCT-II spectral noise expansion so expanded latents stay exactly on the flow-matching manifold. "
@@ -400,6 +405,7 @@ class C2SConfigNode:
                     "BOOLEAN",
                     {
                         "default": True,
+                        "advanced": True,
                         "tooltip": (
                             "Prints a per-step C2S EVAL REPORT table to the ComfyUI console showing sigma, aligned sigma, "
                             "latent TxHxW, token %, expansion flags, step latency (ms), active attention backend, and sparse window."
@@ -415,6 +421,7 @@ class C2SConfigNode:
                         "min": 0.0,
                         "max": 100000.0,
                         "step": 0.01,
+                        "advanced": True,
                         "tooltip": (
                             "Optional override for spatial power-law amplitude A_sp (P = A * |w|^(-beta)). "
                             "Leave at 0.0 to use the preset's fitted value, or wire from 'C2S Fit Power Spectrum (Latent)'."
@@ -428,6 +435,7 @@ class C2SConfigNode:
                         "min": 0.0,
                         "max": 10.0,
                         "step": 0.01,
+                        "advanced": True,
                         "tooltip": (
                             "Optional override for spatial power-law decay exponent beta_sp. "
                             "Leave at 0.0 to use the preset's fitted value."
@@ -441,6 +449,7 @@ class C2SConfigNode:
                         "min": 0.0,
                         "max": 100000.0,
                         "step": 0.01,
+                        "advanced": True,
                         "tooltip": (
                             "Optional override for temporal power-law amplitude A_tm (used when min_temporal_scale < 1.0). "
                             "Leave at 0.0 to use the preset's fitted value."
@@ -454,6 +463,7 @@ class C2SConfigNode:
                         "min": 0.0,
                         "max": 10.0,
                         "step": 0.01,
+                        "advanced": True,
                         "tooltip": (
                             "Optional override for temporal power-law decay exponent beta_tm. "
                             "Leave at 0.0 to use the preset's fitted value."
@@ -467,6 +477,7 @@ class C2SConfigNode:
                         "min": 1,
                         "max": 16,
                         "step": 1,
+                        "advanced": True,
                         "tooltip": (
                             "Required latent spatial divisibility multiple (2 for 2x2 patchified DiTs like MiniMax H3, FLUX, WAN; "
                             "2 * 16x VAE = 32px pixel multiple)."
@@ -477,6 +488,7 @@ class C2SConfigNode:
                     ["auto", "prefix", "suffix"],
                     {
                         "default": "auto",
+                        "advanced": True,
                         "tooltip": (
                             "Where conditioning tokens (text, refs, keyframes, audio) sit relative to visual tokens in joint self-attention: "
                             "'auto' uses the preset default ('prefix' for MiniMax H3, FLUX, SD3, where visual tokens are last)."
@@ -495,7 +507,6 @@ class C2SConfigNode:
     def create_config(
         self,
         preset: str,
-        use_preset_hyperparams: bool,
         delta: float,
         eta: float,
         min_spatial_scale: float,
@@ -514,11 +525,13 @@ class C2SConfigNode:
         spatial_align: int = 2,
         cond_token_position: str = "auto",
     ) -> Tuple[C2SConfig]:
-        p = MODEL_PRESETS.get(preset, MODEL_PRESETS["Custom"])
+        resolved_preset = LEGACY_PRESET_ALIASES.get(preset, preset)
+        p = MODEL_PRESETS.get(resolved_preset, MODEL_PRESETS["Custom (Manual Sliders)"])
         spec = SPECTRUM_PRESETS[p["spectrum"]]
         is_h3 = bool(p.get("is_minimax_h3", False))
 
-        if use_preset_hyperparams and preset != "Custom":
+        is_custom = resolved_preset.startswith("Custom")
+        if not is_custom:
             eff_delta = float(p["delta"])
             eff_eta = float(p["eta"])
             eff_min_sp = float(p["min_spatial_scale"])
@@ -651,9 +664,16 @@ class C2SModelPatcher:
             timestep = params.get("timestep", None)
 
             # Propagate active coarse `latent_shapes` into `params["c"]` for ComfyUI 0.49 flat-packed models
+            # (Guarded by element-count match so Context Windows slicing T on 15-30s videos stays intact!)
             cur_packed = active_state.get("cur_packed_shapes")
             if isinstance(c_dict, dict) and cur_packed is not None and "latent_shapes" in c_dict:
-                c_dict["latent_shapes"] = list(cur_packed)
+                if (
+                    x_in is not None
+                    and isinstance(x_in, torch.Tensor)
+                    and x_in.ndim == 3
+                    and sum(math.prod(s[1:]) for s in cur_packed) == (x_in.numel() // max(1, x_in.shape[0]))
+                ):
+                    c_dict["latent_shapes"] = list(cur_packed)
 
             # Propagate per-step `[sigma_model, sigma_next]` for H3 PDD head bank alignment
             step_ss = active_state.get("step_sample_sigmas")

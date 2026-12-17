@@ -54,19 +54,19 @@ SPECTRUM_PRESETS: Dict[str, Dict[str, float]] = {
 }
 
 MODEL_PRESETS: Dict[str, Dict[str, object]] = {
-    "FastH3 OmniRef 8-Step": {
+    "FastH3 OmniRef 8-Step — Quality (4 full-res)": {
         "spectrum": "Video (MiniMax H3 / FastH3)",
-        "delta": 0.0003,             # Calibrated for Shift=12.0: ~3 coarse, 2 ramp, 3 full-res steps
-        "eta": 0.30,
+        "delta": 0.00006,            # 1080p: 3x 25%, 1x 49%, 4x 100% (~1.53x speedup, cleanest static edges)
+        "eta": 0.25,
         "min_spatial_scale": 0.5,
         "min_temporal_scale": 1.0,   # Temporal locked (17k+5 grid, audio sync, white temporal spectrum)
         "spatial_align": 2,          # 16x VAE * 2x2 patch = 32px pixel multiple
-        "cond_token_position": "prefix",  # H3 PackedLayout = [text, keyframes, refs, audio, video-last]
+        "cond_token_position": "prefix",
         "is_minimax_h3": True,
     },
-    "FastH3 8-Step V2 (768p / 1MP)": {
+    "FastH3 OmniRef 8-Step — Balanced (3 full-res)": {
         "spectrum": "Video (MiniMax H3 / FastH3)",
-        "delta": 0.0005,             # Calibrated for Shift=10.0: ~4 coarse, 1 ramp, 3 full-res steps
+        "delta": 0.00015,            # 1080p: 4x 25%, 1x 53%, 3x 100% (~1.77x speedup)
         "eta": 0.30,
         "min_spatial_scale": 0.5,
         "min_temporal_scale": 1.0,
@@ -74,9 +74,39 @@ MODEL_PRESETS: Dict[str, Dict[str, object]] = {
         "cond_token_position": "prefix",
         "is_minimax_h3": True,
     },
-    "MiniMax H3 Base (768p / 1MP)": {
+    "FastH3 OmniRef 8-Step — Fast (2 full-res)": {
         "spectrum": "Video (MiniMax H3 / FastH3)",
-        "delta": 0.0003,
+        "delta": 0.00030,            # 1080p: 4x 25%, 1x 31%, 1x 69%, 2x 100% (~2.00x speedup)
+        "eta": 0.30,
+        "min_spatial_scale": 0.5,
+        "min_temporal_scale": 1.0,
+        "spatial_align": 2,
+        "cond_token_position": "prefix",
+        "is_minimax_h3": True,
+    },
+    "FastH3 OmniRef 8-Step — Ultra-Clean (0.65x floor)": {
+        "spectrum": "Video (MiniMax H3 / FastH3)",
+        "delta": 0.00010,            # 1080p: 4x 44% (700p floor), 1x 72%, 3x 100% (~1.46x speedup)
+        "eta": 0.25,
+        "min_spatial_scale": 0.65,
+        "min_temporal_scale": 1.0,
+        "spatial_align": 2,
+        "cond_token_position": "prefix",
+        "is_minimax_h3": True,
+    },
+    "FastH3 8-Step V2 (Shift 10)": {
+        "spectrum": "Video (MiniMax H3 / FastH3)",
+        "delta": 0.00020,            # 1080p: 4x 25%, 1x 57%, 3x 100% (~1.75x speedup)
+        "eta": 0.30,
+        "min_spatial_scale": 0.5,
+        "min_temporal_scale": 1.0,
+        "spatial_align": 2,
+        "cond_token_position": "prefix",
+        "is_minimax_h3": True,
+    },
+    "MiniMax H3 Base (Dense / 25-50 steps)": {
+        "spectrum": "Video (MiniMax H3 / FastH3)",
+        "delta": 0.00030,
         "eta": 0.25,
         "min_spatial_scale": 0.5,
         "min_temporal_scale": 1.0,
@@ -84,76 +114,24 @@ MODEL_PRESETS: Dict[str, Dict[str, object]] = {
         "cond_token_position": "prefix",
         "is_minimax_h3": True,
     },
-    "FLUX 3 / FLUX Base (4K)": {
-        "spectrum": "Image (FLUX / Ideogram)",
-        "delta": 0.01,
-        "eta": 0.3,
-        "min_spatial_scale": 0.25,
-        "min_temporal_scale": 1.0,
-        "spatial_align": 2,
-        "cond_token_position": "prefix",
-        "is_minimax_h3": False,
-    },
-    "FLUX 3 Distilled (4K)": {
-        "spectrum": "Image (FLUX / Ideogram)",
-        "delta": 0.05,
-        "eta": 0.3,
-        "min_spatial_scale": 0.25,
-        "min_temporal_scale": 1.0,
-        "spatial_align": 2,
-        "cond_token_position": "prefix",
-        "is_minimax_h3": False,
-    },
-    "FLUX.2 Klein Distilled (2K)": {
-        "spectrum": "Image (FLUX / Ideogram)",
-        "delta": 0.01,
-        "eta": 0.7,
-        "min_spatial_scale": 0.25,
-        "min_temporal_scale": 1.0,
-        "spatial_align": 2,
-        "cond_token_position": "prefix",
-        "is_minimax_h3": False,
-    },
-    "Ideogram 4 (4K / 2K)": {
-        "spectrum": "Image (FLUX / Ideogram)",
-        "delta": 0.1,
-        "eta": 0.1,
-        "min_spatial_scale": 0.25,
-        "min_temporal_scale": 1.0,
-        "spatial_align": 2,
-        "cond_token_position": "prefix",
-        "is_minimax_h3": False,
-    },
-    "WAN 2.2 A14B (720p)": {
-        "spectrum": "Video (WAN 2.2)",
-        "delta": 0.005,
-        "eta": 0.1,
-        "min_spatial_scale": 2.0 / 3.0,
-        "min_temporal_scale": 0.5,
-        "spatial_align": 2,
-        "cond_token_position": "prefix",
-        "is_minimax_h3": False,
-    },
-    "WAN 2.2 A14B (960p)": {
-        "spectrum": "Video (WAN 2.2)",
-        "delta": 0.005,
-        "eta": 0.1,
+    "Custom (Manual Sliders)": {
+        "spectrum": "Video (MiniMax H3 / FastH3)",
+        "delta": 0.00015,
+        "eta": 0.30,
         "min_spatial_scale": 0.5,
-        "min_temporal_scale": 0.5,
+        "min_temporal_scale": 1.0,
         "spatial_align": 2,
         "cond_token_position": "prefix",
-        "is_minimax_h3": False,
+        "is_minimax_h3": True,
     },
-    "Custom": {
-        "spectrum": "Image (FLUX / Ideogram)",
-        "delta": 0.05,
-        "eta": 0.2,
-        "min_spatial_scale": 0.25,
-        "min_temporal_scale": 0.5,
-        "spatial_align": 2,
-        "cond_token_position": "prefix",
-        "is_minimax_h3": False,
-    },
+}
+
+# Hidden backward-compatibility aliases for older saved workflows
+LEGACY_PRESET_ALIASES: Dict[str, str] = {
+    "FastH3 OmniRef 8-Step": "FastH3 OmniRef 8-Step — Balanced (3 full-res)",
+    "FastH3 8-Step V2 (768p / 1MP)": "FastH3 8-Step V2 (Shift 10)",
+    "MiniMax H3 Base (768p / 1MP)": "MiniMax H3 Base (Dense / 25-50 steps)",
+    "Custom": "Custom (Manual Sliders)",
 }
 
 
@@ -371,6 +349,16 @@ def build_resolution_schedule(
             cur_t = max(cur_t, prev_t)
             cur_h = max(cur_h, prev_h)
             cur_w = max(cur_w, prev_w)
+
+        # Snap near-full grids (>= 92% of target voxels) straight to full target
+        # to avoid wasteful 2-pixel micro-expansions (e.g. 48x82 -> 48x84).
+        if (cur_h, cur_w) != (target_h, target_w) and (cur_h * cur_w) >= 0.92 * (target_h * target_w):
+            cur_h, cur_w = target_h, target_w
+
+        # Avoid pointless micro-expansions (< 8% area growth, e.g. 30x52 -> 30x54)
+        if idx > 0 and (cur_h, cur_w) != (target_h, target_w) and (cur_h, cur_w) != (prev_h, prev_w):
+            if (cur_h * cur_w) < 1.08 * (prev_h * prev_w):
+                cur_h, cur_w = prev_h, prev_w
 
         schedule.append((cur_t, cur_h, cur_w))
         prev_t, prev_h, prev_w = cur_t, cur_h, cur_w

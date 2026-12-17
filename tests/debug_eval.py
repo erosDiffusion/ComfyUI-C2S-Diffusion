@@ -159,8 +159,7 @@ def run_real_comfy_h3_integration(cfg_node, patch_node, samp_node):
     )
 
     c2s_cfg = cfg_node.create_config(
-        preset="FastH3 OmniRef 8-Step",
-        use_preset_hyperparams=True,
+        preset="FastH3 OmniRef 8-Step — Fast (2 full-res)",
         delta=0.0003,
         eta=0.30,
         min_spatial_scale=0.5,
@@ -249,8 +248,7 @@ def main():
 
     # 2. Regression check B1: KSAMPLER injects extra_args["denoise_mask"] = None
     cfg_omni = cfg_node.create_config(
-        preset="FastH3 OmniRef 8-Step",
-        use_preset_hyperparams=True,
+        preset="FastH3 OmniRef 8-Step — Fast (2 full-res)",
         delta=0.0003, eta=0.30,
         min_spatial_scale=0.5, min_temporal_scale=1.0,
         stage_mode="continuous", enable_coarse=True, enable_sparse=True,
@@ -323,18 +321,18 @@ def main():
     assert win_tm == 37, f"B5 FAILED: expected win_tm=37 when min_temporal_scale=1.0, got {win_tm}"
     print(f"[PASS] B5 (Temporal window locked to full T={win_tm} when min_temporal_scale=1.0; spatial win={win_sp})")
 
-    # 6. Regression check B7: use_preset_hyperparams=False honors sliders on non-Custom presets
+    # 6. Regression check B7: Custom (Manual Sliders) honors sliders while keeping fitted H3 spectrum
     cfg_custom_sliders = cfg_node.create_config(
-        preset="FastH3 OmniRef 8-Step",
-        use_preset_hyperparams=False,
-        delta=0.002, eta=0.55,
+        preset="Custom (Manual Sliders)",
+        delta=0.0002, eta=0.55,
         min_spatial_scale=0.75, min_temporal_scale=1.0,
         stage_mode="continuous", enable_coarse=True, enable_sparse=True,
         attention_backend="auto", vsa_mode="auto_defer",
         use_timestep_alignment=True, debug_log=False,
     )[0]
-    assert abs(cfg_custom_sliders.delta - 0.002) < 1e-6 and abs(cfg_custom_sliders.min_spatial_scale - 0.75) < 1e-6
-    print("[PASS] B7 (use_preset_hyperparams=False honors sliders while keeping preset spectrum)")
+    assert abs(cfg_custom_sliders.delta - 0.0002) < 1e-6 and abs(cfg_custom_sliders.min_spatial_scale - 0.75) < 1e-6
+    assert abs(cfg_custom_sliders.A_sp - 48.016) < 1e-3, "B7 FAILED: Custom lost fitted H3 spectrum!"
+    print("[PASS] B7 (Custom (Manual Sliders) honors sliders while keeping fitted H3 spectrum)")
 
     # 7. Regression check B8: ComfyUI 0.49 flat-packed 3D latent [1, 1, N] with latent_shapes
     vid_1080 = torch.randn(1, 24, 4, 68, 120)

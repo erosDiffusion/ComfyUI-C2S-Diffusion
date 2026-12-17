@@ -1695,15 +1695,6 @@
           "link": null
         },
         {
-          "localized_name": "use_preset_hyperparams",
-          "name": "use_preset_hyperparams",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "use_preset_hyperparams"
-          },
-          "link": null
-        },
-        {
           "localized_name": "delta",
           "name": "delta",
           "type": "FLOAT",
@@ -1875,10 +1866,9 @@
         }
       ],
       "widgets_values": [
-        "FastH3 OmniRef 8-Step",
-        true,
-        0.0003,
-        0.3,
+        "FastH3 OmniRef 8-Step \u2014 Quality (4 full-res)",
+        6e-05,
+        0.25,
         0.5,
         1,
         "continuous",
@@ -1896,10 +1886,9 @@
         "auto"
       ],
       "widgets_values_named": {
-        "preset": "FastH3 OmniRef 8-Step",
-        "use_preset_hyperparams": true,
-        "delta": 0.0003,
-        "eta": 0.3,
+        "preset": "FastH3 OmniRef 8-Step \u2014 Quality (4 full-res)",
+        "delta": 6e-05,
+        "eta": 0.25,
         "min_spatial_scale": 0.5,
         "min_temporal_scale": 1,
         "stage_mode": "continuous",
