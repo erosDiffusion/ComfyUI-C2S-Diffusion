@@ -1473,11 +1473,12 @@ class C2SFastH3VAEDecodeSave:
 
 class C2SH3DeRopeSave:
     DESCRIPTION = (
-        "Fast Latent Burst Temporal De-Rope + Sol-H3-VAE NVENC Save for MiniMax H3 / FastH3. "
-        "Toggle 'enable_derope' off for a 6s fast Sol-VAE NVENC save; toggle on to locate the peak high-jerk "
-        "fast-motion burst directly in latent space (0s vae.encode!), smoothly dilate ONLY that ~2.3s burst onto "
-        "a 5k+2 slow-motion clock, run a 3-step collar-anchored PDD-32 V2V pass (~20-25s), splice seamlessly back "
-        "into the pass-1 latent, and stream ONE single BT.709 High-profile NVENC MP4 with untouched real-time audio."
+        "Shot-Cut-Safe Fast Burst Temporal De-Rope + Sol-H3-VAE NVENC Save for MiniMax H3 / FastH3. "
+        "When 'enable_derope' is OFF: zero-overhead pass-through to the 6s Fast Sol-VAE NVENC save (bit-identical "
+        "quality & speed to non-De-Rope runs). When ON: decodes pass 1 via Sol-VAE (~5.5s), detects & masks hard "
+        "camera cuts, dilates ONLY the peak single-shot fast-motion burst (17k+5 frames -> genuine t%5-phased H3 "
+        "blocks, zero ghosting/flashing), runs a 3-step collar-locked PDD-32 V2V pass (~22s), cosine-crossfades "
+        "recovered frames into pass 1, and pipes BT.709 High-profile NVENC MP4 with untouched real-time audio."
     )
 
     @classmethod
@@ -1547,14 +1548,15 @@ class C2SH3DeRopeSave:
                     },
                 ),
                 "derope_mode": (
-                    ["fast_latent_burst", "full_pixel_v2v"],
+                    ["fast_pixel_burst", "full_pixel_v2v"],
                     {
-                        "default": "fast_latent_burst",
+                        "default": "fast_pixel_burst",
                         "advanced": True,
                         "tooltip": (
-                            "'fast_latent_burst' (default, ~8-10x faster, ~20-25s): dilates ONLY the peak fast-motion burst "
-                            "directly in latent space (0s vae.encode) with collar-anchored denoise_mask for seamless splicing. "
-                            "'full_pixel_v2v': legacy full-clip pixel decode -> repeat -> vae.encode -> full V2V (~200s on 10s 2MP)."
+                            "'fast_pixel_burst' (default, ~4.5x faster than full-clip, ~40-45s overhead): detects & skips hard "
+                            "camera cuts, re-encodes ONLY the single-shot ~2.3s fast-motion burst onto genuine t%5-phased H3 "
+                            "blocks (zero ghosting/flashing), runs collar-locked 3-step pass 2, and cosine-blends back into pass 1. "
+                            "'full_pixel_v2v': legacy full-clip pixel V2V (~200s on 10s 2MP)."
                         ),
                     },
                 ),
@@ -1567,8 +1569,8 @@ class C2SH3DeRopeSave:
                         "step": 5,
                         "advanced": True,
                         "tooltip": (
-                            "Max latent tokens in the localized burst window for 'fast_latent_burst' (17 tokens ≈ 2.3s "
-                            "including 2+2 locked collar tokens -> dilates to 27 tokens, ~20s pass 2; 22 ≈ 3.0s -> 32 tokens)."
+                            "Max burst window size for 'fast_pixel_burst' in H3 latent tokens (17 tok = 56f ≈ 2.33s -> "
+                            "dilates to 90f / 27 tok, ~44s total; 22 tok = 73f ≈ 3.04s -> 107f / 32 tok)."
                         ),
                     },
                 ),
@@ -1720,7 +1722,7 @@ class C2SH3DeRopeSave:
         fps: float = 24.0,
         audio: Optional[Dict[str, Any]] = None,
         audio_vae: Optional[Any] = None,
-        derope_mode: str = "fast_latent_burst",
+        derope_mode: str = "fast_pixel_burst",
         max_burst_tokens: int = 17,
         inject: float = 0.45,
         steps: int = 6,

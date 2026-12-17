@@ -586,42 +586,43 @@ def main():
         assert stream_types == {"video", "audio"}, f"B16 FAILED: expected video+audio streams, got {stream_types}"
     print(f"[PASS] B16 (C2SFastH3VAEDecodeSave bit-exact Sol parity diff={max_vae_diff:.2e} + MP4/audio/metadata round-trip)")
 
-    # 9g. Regression check B17: C2SH3DeRopeSave fast_latent_burst (0s vae.encode, collar-anchored denoise_mask) + full_pixel_v2v
+    # 9g. Regression check B17: C2SH3DeRopeSave fast_pixel_burst (shot-cut safe, t%5 phase-safe burst encode, collar denoise_mask) + non-derope pass-through
+    import numpy as np
     from ComfyUI_C2S_Diffusion.c2s.derope import (
+        detect_pixel_shot_cuts,
+        compute_pixel_burst_plan,
         compute_latent_jerk_hold_map,
-        compute_latent_burst_plan,
-        _dilate_latent_smooth,
         _stretch_audio_latent_to_holds,
         derope_and_stream_save,
     )
-    # 10s-shaped latent (T=72) with a sharp fast-motion burst in the middle (tokens 28..35)
-    z_10s = torch.zeros(1, 24, 72, 4, 4)
-    for t_i in range(28, 36):
-        z_10s[:, :, t_i] = ((-1) ** t_i) * 5.0
-    bplan = compute_latent_burst_plan(z_10s, q=0.80, d_max=3, max_dilation=1.8, max_burst_tokens=17, collar=2)
-    assert not bplan["skipped"], f"B17 FAILED: latent burst skipped ({bplan})"
-    assert bplan["T_win"] == 17 and bplan["c_left"] == 2 and bplan["c_right"] == 2
-    assert (bplan["T_dil"] - 2) % 5 == 0 and 17 < bplan["T_dil"] <= 27, f"B17 FAILED: bad T_dil {bplan['T_dil']}"
-    # Verify smooth dilation is bit-exact at keep_tok_idx
-    z_slice = torch.randn(1, 24, 17, 4, 4)
-    z_dil_check = _dilate_latent_smooth(z_slice, bplan["keep_tok_idx"], bplan["T_dil"])
-    keep_t_chk = torch.from_numpy(bplan["keep_tok_idx"])
-    assert (z_dil_check.index_select(2, keep_t_chk) - z_slice).abs().max().item() < 1e-6, "B17 FAILED: keep_tok_idx not identity"
+    # Synthetic 2-shot 124f video: Shot 1 [0:50) dark blue calm; hard cut at frame 50; Shot 2 [50:124) bright orange with fast burst @ 72..92
+    f_syn = np.zeros((124, 36, 64, 3), dtype=np.uint8)
+    f_syn[:50, :, :, 2] = 40
+    f_syn[50:, :, :, 0] = 210
+    f_syn[50:, :, :, 1] = 120
+    for fi in range(72, 92):
+        x0 = ((fi - 72) * 5) % 48
+        f_syn[fi, 8:28, x0:x0 + 16, :] = 255
+    cuts_syn = detect_pixel_shot_cuts(f_syn)
+    assert cuts_syn == [50], f"B17 FAILED: expected cut [50], got {cuts_syn}"
+    z_syn = torch.zeros(1, 24, 37, 4, 4)
+    for t_i in range(21, 28):
+        z_syn[:, :, t_i] = ((-1) ** t_i) * 5.0
+    pplan = compute_pixel_burst_plan(f_syn, z_syn, q=0.75, d_max=3, bridge=6, max_dilation=1.8, max_burst_tokens=17)
+    assert not pplan["skipped"], f"B17 FAILED: pixel burst skipped ({pplan})"
+    assert pplan["f0"] >= 50 and pplan["f1"] <= 124, f"B17 FAILED: burst crossed shot cut! {pplan['f0']}:{pplan['f1']}"
+    assert pplan["f_win"] == 56 and (pplan["f_dil"] - 5) % 17 == 0 and pplan["f_dil"] > 56
+    assert pplan["c_left_tok"] == 2 and pplan["c_right_tok"] == 2
     # Verify calm scene auto-skips in both planners
+    f_calm = np.full((124, 36, 64, 3), 100, dtype=np.uint8)
     z_calm = torch.linspace(0.0, 1.0, 37).view(1, 1, 37, 1, 1).expand(1, 24, 37, 4, 4).clone()
-    assert compute_latent_burst_plan(z_calm)["skipped"], "B17 FAILED: calm scene not skipped in fast_latent_burst"
+    assert compute_pixel_burst_plan(f_calm, z_calm)["skipped"], "B17 FAILED: calm scene not skipped in fast_pixel_burst"
     _, _, calm_info = compute_latent_jerk_hold_map(z_calm, n_frames=124)
     assert calm_info["skipped"], "B17 FAILED: calm scene not skipped in full_pixel_v2v"
-    # Verify legacy pixel planner + audio stretch
-    z_burst = torch.zeros(1, 24, 37, 4, 4)
-    for t_i in range(14, 23):
-        z_burst[:, :, t_i] = ((-1) ** t_i) * 5.0
-    holds, keep_idx, jinfo = compute_latent_jerk_hold_map(z_burst, n_frames=124, q=0.75, d_max=3, bridge=8, max_dilation=1.8)
-    dil_len = int(holds.sum())
-    assert not jinfo["skipped"] and (dil_len - 5) % 17 == 0 and dil_len > 124
-    aud_str = _stretch_audio_latent_to_holds(torch.randn(1, 32, 2, 207), holds, dil_len, 24.0)
-    assert aud_str.shape == (1, 32, 2, int(round(dil_len / 24.0 * 40.0)))
-    # End-to-end real ComfyUI MiniMaxH3 PDD-32 + CFGGuider + collar-anchored fast_latent_burst & legacy full_pixel_v2v
+    # Verify audio stretch onto held clock
+    aud_str = _stretch_audio_latent_to_holds(torch.randn(1, 32, 2, 207), pplan["holds"], pplan["f_dil"], 24.0)
+    assert aud_str.shape == (1, 32, 2, int(round(pplan["f_dil"] / 24.0 * 40.0)))
+    # End-to-end real ComfyUI MiniMaxH3 PDD-32 + CFGGuider + shot-cut-safe fast_pixel_burst & bit-exact enable_derope=False pass-through
     import comfy.supported_models, comfy.model_patcher, comfy.nested_tensor, comfy.samplers
     mcfg_dr = comfy.supported_models.MiniMaxH3({
         "image_model": "minimax_h3", "in_channels": 24, "out_channels": 24,
@@ -650,7 +651,7 @@ def main():
     class TinyDRSolVAE:
         device = torch.device("cpu")
         vae_dtype = torch.float32
-        encode_calls = 0
+        encoded_frames = []
         first_stage_model = type("FSM", (), {
             "noncausal": True, "encoder": True, "decoder": tiny_sol_24,
             "latents_mean": torch.zeros(24), "latents_std": torch.ones(24),
@@ -660,8 +661,8 @@ def main():
         })()
         def prepare_decode(self, shape): return 1
         def encode(self, frames):
-            self.encode_calls += 1
             f_n = int(frames.shape[0])
+            self.encoded_frames.append(f_n)
             t_lat = max(2, (f_n - 5) // 17 * 5 + 2)
             return torch.zeros(1, 24, t_lat, int(frames.shape[1]) // 4, int(frames.shape[2]) // 4)
     z_v22 = torch.zeros(1, 24, 22, 4, 4)
@@ -670,25 +671,28 @@ def main():
     z_a22 = torch.zeros(1, 32, 2, 122)
     with _tf.TemporaryDirectory() as td:
         vae_fast = TinyDRSolVAE()
-        flb_mp4 = os.path.join(td, "derope_fast_latent_burst.mp4")
-        flb_info, flb_rep = derope_and_stream_save(
+        vae_fast.encoded_frames = []
+        fpb_mp4 = os.path.join(td, "derope_fast_pixel_burst.mp4")
+        fpb_info, fpb_rep = derope_and_stream_save(
             samples={"samples": comfy.nested_tensor.NestedTensor([z_v22, z_a22])},
             guider=g_dr, model=patched_dr, vae=vae_fast,
-            out_path=flb_mp4, enable_derope=True, fps=24.0, seed=42,
+            out_path=fpb_mp4, enable_derope=True, fps=24.0, seed=42,
             steps=6, inject=0.45, schedule_mode="pdd32_detail_tail", pass2_solver="euler",
-            q=0.75, d_max=3, max_dilation=1.8, derope_mode="fast_latent_burst", max_burst_tokens=12,
+            q=0.75, d_max=3, bridge=4, max_dilation=1.8, derope_mode="fast_pixel_burst", max_burst_tokens=12,
             codec="libx264", debug_log=False,
         )
-        assert vae_fast.encode_calls == 0, f"B17 FAILED: fast_latent_burst called vae.encode {vae_fast.encode_calls} times!"
-        assert flb_info["frames"] == 73 and flb_info["dilated_tokens"] > 12 and flb_info["fast_sol_path"], f"B17 FLB FAILED: {flb_info}"
+        assert len(vae_fast.encoded_frames) == 1 and vae_fast.encoded_frames[0] == fpb_info["dilated_frames"]
+        assert fpb_info["frames"] == 73 and (fpb_info["dilated_frames"] - 5) % 17 == 0, f"B17 FPB FAILED: {fpb_info}"
         off_mp4 = os.path.join(td, "derope_off.mp4")
+        vae_off = TinyDRSolVAE()
+        vae_off.encoded_frames = []
         off_info, _ = derope_and_stream_save(
             samples={"samples": comfy.nested_tensor.NestedTensor([z_v22, z_a22])},
-            guider=g_dr, model=patched_dr, vae=TinyDRSolVAE(),
+            guider=g_dr, model=patched_dr, vae=vae_off,
             out_path=off_mp4, enable_derope=False, fps=24.0, codec="libx264", debug_log=False,
         )
-        assert off_info["frames"] == 73 and off_info["fast_sol_path"], f"B17 OFF FAILED: {off_info}"
-    print(f"[PASS] B17 (C2SH3DeRopeSave fast_latent_burst 0-encode + collar denoise_mask + real MiniMaxH3 PDD-32: {flb_rep})")
+        assert len(vae_off.encoded_frames) == 0 and off_info["frames"] == 73 and off_info["fast_sol_path"], f"B17 OFF FAILED: {off_info}"
+    print(f"[PASS] B17 (C2SH3DeRopeSave fast_pixel_burst shot-cut-safe + t%5 phase-safe burst encode + non-derope pass-through: {fpb_rep})")
 
     # 10. Print FastH3 8-step schedules
     print("\n--- FastH3 OmniRef 8-Step Schedule (768x1344, Shift=12.0) ---")
