@@ -33,6 +33,7 @@ from .c2s.spectral_ops import (
 )
 from .c2s.state import C2SRuntimeState
 from .c2s.sampler import sample_c2s
+from .c2s.fast_vae import fast_decode_and_stream_save
 
 try:
     import comfy.samplers
@@ -1292,11 +1293,189 @@ class C2SPDD32SchedulerNode:
         return (sigmas,)
 
 
+class C2SFastH3VAEDecodeSave:
+    DESCRIPTION = (
+        "Fast streaming MiniMax H3 Video VAE decoder & direct hardware-NVENC MP4 writer (replaces "
+        "VAEDecode + CreateVideo + SaveVideo in one node). Uses Sol-H3-VAE's 24L NonCausalViT3DDecoder "
+        "with cached geometry and precomputed 2-parity 3D RoPE tables (12x fewer RoPE trig ops, bit-identical), "
+        "finalizes decoded 17-frame blocks directly to uint8 on GPU (4x smaller PCIe transfer, avoids the "
+        "6-18 GB CPU float32 RAM spike on 10-30s 2MP videos), and streams blocks asynchronously into NVENC "
+        "(h264_nvenc / hevc_nvenc / av1_nvenc) with audio muxing and embedded ComfyUI workflow metadata."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "samples": (
+                    "LATENT",
+                    {
+                        "tooltip": (
+                            "MiniMax H3 AV NestedTensor latent (from SamplerCustomAdvanced) or plain 5D video latent. "
+                            "Extracts the video stream automatically (and audio stream if audio_vae is wired)."
+                        ),
+                    },
+                ),
+                "vae": (
+                    "VAE",
+                    {
+                        "tooltip": (
+                            "MiniMax H3 Video VAE — use 'minimax_h3_sol_vae_int8_convrot.safetensors' for ~3.5-4x faster "
+                            "non-causal whole-clip decoding (also works with stock tiled VAEs as a fallback)."
+                        ),
+                    },
+                ),
+                "filename_prefix": (
+                    "STRING",
+                    {
+                        "default": "h3_c2s",
+                        "tooltip": "Output filename prefix inside ComfyUI's output directory (e.g. 'h3_c2s' -> h3_c2s_00001_.mp4).",
+                    },
+                ),
+                "fps": (
+                    "FLOAT",
+                    {
+                        "default": 24.0,
+                        "min": 1.0,
+                        "max": 120.0,
+                        "step": 1.0,
+                        "tooltip": "Output video frame rate (24.0 for MiniMax H3 / FastH3).",
+                    },
+                ),
+            },
+            "optional": {
+                "audio": (
+                    "AUDIO",
+                    {
+                        "tooltip": "Optional pre-decoded AUDIO (e.g. from VAEDecodeAudio) to mux into the MP4 in a single pass.",
+                    },
+                ),
+                "audio_vae": (
+                    "VAE",
+                    {
+                        "tooltip": (
+                            "Optional MiniMax H3 Audio VAE: if wired (and 'audio' is not connected), automatically decodes "
+                            "the stereo audio stream from the AV latent and muxes it into the MP4."
+                        ),
+                    },
+                ),
+                "codec": (
+                    ["h264_nvenc", "hevc_nvenc", "av1_nvenc", "libx264"],
+                    {
+                        "default": "h264_nvenc",
+                        "advanced": True,
+                        "tooltip": (
+                            "Hardware/CPU video encoder: 'h264_nvenc' (default, 0% CUDA SM contention on NVIDIA GPUs, "
+                            "widest player compatibility), 'hevc_nvenc', 'av1_nvenc', or 'libx264' CPU fallback."
+                        ),
+                    },
+                ),
+                "quality_crf": (
+                    "INT",
+                    {
+                        "default": 17,
+                        "min": 10,
+                        "max": 35,
+                        "step": 1,
+                        "advanced": True,
+                        "tooltip": "Constant-quality factor (NVENC -cq / x264 -crf). Lower = higher quality/bitrate (17 = visually lossless).",
+                    },
+                ),
+                "debug_log": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "advanced": True,
+                        "tooltip": "Print exact load/decode+encode timing and CPU float32 RAM saved to the ComfyUI console.",
+                    },
+                ),
+            },
+            "hidden": {
+                "prompt": "PROMPT",
+                "extra_pnginfo": "EXTRA_PNGINFO",
+            },
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("video_path",)
+    OUTPUT_TOOLTIPS = ("Absolute path of the saved MP4 file (also previewed inline in ComfyUI).",)
+    OUTPUT_NODE = True
+    FUNCTION = "decode_and_save"
+    CATEGORY = "sampling/C2S Diffusion"
+
+    def decode_and_save(
+        self,
+        samples: Dict[str, Any],
+        vae: Any,
+        filename_prefix: str = "h3_c2s",
+        fps: float = 24.0,
+        audio: Optional[Dict[str, Any]] = None,
+        audio_vae: Optional[Any] = None,
+        codec: str = "h264_nvenc",
+        quality_crf: int = 17,
+        debug_log: bool = True,
+        prompt: Optional[Dict[str, Any]] = None,
+        extra_pnginfo: Optional[Dict[str, Any]] = None,
+    ):
+        import os
+        import folder_paths
+        from comfy.cli_args import args as comfy_args
+
+        raw_samples = samples["samples"]
+        if is_nested_latent(raw_samples):
+            _, vid_t = find_visual_part(raw_samples)
+        else:
+            vid_t = raw_samples
+        est_h = int(vid_t.shape[-2]) * 16 if vid_t.ndim >= 4 else 1088
+        est_w = int(vid_t.shape[-1]) * 16 if vid_t.ndim >= 4 else 1920
+
+        full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+            filename_prefix,
+            folder_paths.get_output_directory(),
+            est_w,
+            est_h,
+        )
+        file = f"{filename}_{counter:05}_.mp4"
+        out_path = os.path.join(full_output_folder, file)
+
+        metadata: Optional[Dict[str, Any]] = None
+        if not getattr(comfy_args, "disable_metadata", False):
+            md: Dict[str, Any] = {}
+            if extra_pnginfo is not None:
+                md.update(extra_pnginfo)
+            if prompt is not None:
+                md["prompt"] = prompt
+            if md:
+                metadata = md
+
+        fast_decode_and_stream_save(
+            samples=samples,
+            vae=vae,
+            out_path=out_path,
+            fps=fps,
+            audio=audio,
+            audio_vae=audio_vae,
+            codec=codec,
+            quality_crf=quality_crf,
+            metadata=metadata,
+            debug_log=debug_log,
+        )
+
+        return {
+            "ui": {
+                "images": [{"filename": file, "subfolder": subfolder, "type": "output"}],
+                "animated": (True,),
+            },
+            "result": (out_path,),
+        }
+
+
 NODE_CLASS_MAPPINGS = {
     "C2SConfigNode": C2SConfigNode,
     "C2SModelPatcher": C2SModelPatcher,
     "C2SSamplerNode": C2SSamplerNode,
     "C2SPDD32SchedulerNode": C2SPDD32SchedulerNode,
+    "C2SFastH3VAEDecodeSave": C2SFastH3VAEDecodeSave,
     "C2SPowerSpectrumFit": C2SPowerSpectrumFit,
     "C2SSchedulePreview": C2SSchedulePreview,
 }
@@ -1306,6 +1485,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "C2SModelPatcher": "C2S Apply Sparse Attention (Model)",
     "C2SSamplerNode": "C2S Progressive Sampler",
     "C2SPDD32SchedulerNode": "C2S PDD-32 / Flow Scheduler",
+    "C2SFastH3VAEDecodeSave": "C2S Fast H3 VAE Decode & Save (NVENC)",
     "C2SPowerSpectrumFit": "C2S Fit Power Spectrum (Latent)",
     "C2SSchedulePreview": "C2S Schedule Preview",
 }

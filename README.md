@@ -53,21 +53,22 @@ pip install natten       # 3D video neighborhood attention (NA3D)
 
 Without them a chunked PyTorch SDPA fallback runs (correct, a bit slower).
 
-## Example workflow
+## Example workflows
 
-[`example_workflows/c2s_fasth3_omniref_1080p.json`](example_workflows/c2s_fasth3_omniref_1080p.json)
-is the exact 26-node graph that generated the video above — drag it onto the
-ComfyUI canvas (API-format JSON, auto-converted on load).
+1. **[`example_workflows/c2s_fasth3_omniref_1080p.json`](example_workflows/c2s_fasth3_omniref_1080p.json)** — 5s 1920×1088 (124 frames, 8 steps, OmniRef reference-to-video) graph that generated the video above.
+2. **[`example_workflows/h3_c2s_decode.json`](example_workflows/h3_c2s_decode.json)** — **10s 1920×1088 (243 frames, 4 steps) Fast Decode workflow** using `C2S PDD-32 / Flow Scheduler` (`pdd32_detail_tail`, 4 steps) + `Quality` + `euler` + **`C2S Fast H3 VAE Decode & Save (NVENC)`** with `minimax_h3_sol_vae_int8_convrot.safetensors` (**63.3 s** sampling + **5.9 s** decode/NVENC MP4 save with audio, avoiding 5.67 GB of float32 CPU RAM; vs **11.3 s** stock `VAEDecode` + `SaveVideo` with the same Sol VAE):
 
-Models (FastH3 OmniRef — the ones used for the video):
+![C2S Fast H3 10s 1080p 4-step + Fast Sol-VAE NVENC last frame](assets/h3_c2s_decode_last_frame.jpg)
+
+Models (FastH3 OmniRef — the ones used for the workflows):
 
 | Node expects | File |
 |---|---|
 | UNETLoader | `fasth3_omniref_8step_pruned_int8_convrot.safetensors` |
 | CLIPLoader (`type=minimax`) | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` |
-| VAELoader (video) | `minimax_h3_video_vae_int8_convrot.safetensors` |
+| VAELoader (video) | `minimax_h3_sol_vae_int8_convrot.safetensors` *(recommended, ~3.5–4× faster non-causal 24L)* or `minimax_h3_video_vae_int8_convrot.safetensors` |
 | VAELoader (audio) | `minimax_h3_audio_vae_fp32.safetensors` |
-| ModelPreviewOverride | `taeh3.safetensors` (preview only — remove the node if you don't have it) |
+| ModelPreviewOverride | `taeh3.safetensors` (preview only — remove or bypass the node if you don't have it) |
 
 Images: the `assets/` folder ships with
 
@@ -157,6 +158,7 @@ Porting C2S from the paper's reference setting to live **ComfyUI 0.49 + MiniMax 
 - **Center-aligned MiniMax H3 coarse RoPE (`_build_aligned_h3_coarse_layout`):** MiniMax H3's default `endpoint=False` axis mapping (`arange(n)/n`) shifts a 0.5× coarse grid by **`+16 px`** relative to full-res `ref_img` and late steps, causing wavy static-background ghosts. Rebuilding the coarse `PackedLayout` with center-aligned coordinates `u_i = (i + 0.5)/n_cur - 0.5/n_full` reduces RoPE spatial drift to **`8.9e-15`**.
 - **Distilled PDD-32 head & audio-stream timestep alignment:** When spectral noise expansion shifts `sigma` upward (`use_timestep_alignment=True`), C2S injects the exact `[sigma_model, sigma_next]` pair into `sample_sigmas` so MiniMax H3's 32-head PDD `FinalLayer` integrates the true interval instead of snapping to the prior sigma, re-noises the unexpanded stereo audio stream via `align_flow_stream_timestep` to stay on the flow-matching marginal, and spectrally downsamples `fl2va` keyframes with amplitude preservation.
 - **FastH3-VSA coexistence & compiled sparse kernels (`c2s/sparse_attention.py`):** Reads ComfyUI's `minimax_h3_layout` directly (skipping `TokenRefiner`, keeping text/ref/keyframe/audio prefix tokens and block 0 100% dense). Defaults to `vsa_mode="auto_defer"` to preserve FastH3's trained VSA `to_gate_compress` layers while stacking C2S progressive resolution on top (**1.53×–2.00×** faster at 1080p: ~52–65s vs 102.5s baseline on RTX 5090). For dense-trained models, C2S supports **ComfyUI Spark-Attn** (`comfy_kitchen.sol_attn`), **spatially-tiled `torch.flex_attention` 3D** (device-tensor window params for zero Triton recompilation, ~1.5× faster than dense SDPA), NATTEN NA3D, FlashAttention, and chunked SDPA.
+- **Fast Streaming Sol-H3-VAE Decode + NVENC (`c2s/fast_vae.py`, `C2S Fast H3 VAE Decode & Save (NVENC)`):** Replaces `VAEDecode` + `VAEDecodeAudio` + `CreateVideo` + `SaveVideo` in one node. Caches `NonCausalViT3DDecoder` CPU geometry tables (bounded LRU, 0 VRAM), precomputes the 2 shift-parity 3D RoPE tables instead of recomputing 24× (**`0.00e+00`** bit-exact parity), finalizes each 17-frame block directly to `uint8` on GPU (4× less PCIe bandwidth, eliminates the 6–18 GB float32 CPU RAM spike on 10–30s 2MP clips), and streams asynchronously to `h264_nvenc` / `hevc_nvenc` / `av1_nvenc` with BT.709/sRGB High-profile tags, single-pass audio muxing, embedded ComfyUI workflow metadata, and auto-swap protection if video/audio VAEs are reversed. Benchmarked on RTX 5090 (10s / 243f @ 1920×1088): **5.90 s** total vs **11.28 s** stock Sol-VAE + `SaveVideo`.
 - **Empirically fitted H3 spectrum, PDD-32 exact-knot scheduler & preset-first UI:** Uses a power law fitted directly on MiniMax H3 latents (`A_sp=48.016, beta_sp=2.421, A_tm=1.111, beta_tm=0.059`, locking `min_temporal_scale=1.0` for the white temporal spectrum & `17k+5` audio-synced grid). Ships `C2S Progressive Sampler` with 1-NFE expansion-safe `euler`, `er_sde` (with late-step noise taper), `gradient_estimation`, `dpmpp_2m`, and `res_multistep`, plus the optional `C2S PDD-32 / Flow Scheduler` emitting exact integer PDD-32 knots. `C2S Schedule Config` exposes only the `preset` dropdown (`Quality`, `Balanced`, `Fast`, `Ultra-Clean`, `FastH3 V2`, `MiniMax H3 Base`, `Custom`) by default and tucks all 18 tuning knobs (including `use_preset_hyperparams`) into ComfyUI's collapsible **Advanced** drawer.
 
 ## License

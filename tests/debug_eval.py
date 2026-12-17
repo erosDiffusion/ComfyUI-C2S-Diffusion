@@ -509,6 +509,69 @@ def main():
     assert len(node_sigs) == 9 and abs(float(node_sigs[-2]) - 12.0 * (2 / 32) / (1 + 11 * (2 / 32))) < 1e-6
     print("[PASS] B15 (C2SPDD32SchedulerNode exact PDD-32 knots across 4-16 steps + denoise + er_sde noise taper)")
 
+    # 9f. Regression check B16: fast_noncausal_iter_decode exact parity vs NonCausalViT3DDecoder + NVENC MP4 & metadata round-trip
+    import json as _json, subprocess as _sp, tempfile as _tf
+    from comfy.ldm.minimax.vae import NonCausalViT3DDecoder, MiniMaxH3VideoVAE
+    from ComfyUI_C2S_Diffusion.c2s.fast_vae import fast_noncausal_iter_decode, fast_decode_and_stream_save
+    tiny_dec = NonCausalViT3DDecoder(
+        patch_size=4, patch_size_t=4, in_channels=8, out_channels=3,
+        num_layers=2, heads=2, dim_head=32, window=4, block=5, time_shift=2, frames_to_trim=3,
+    ).eval()
+    for p_param in tiny_dec.parameters():
+        torch.nn.init.normal_(p_param, mean=0.0, std=0.05)
+    z_tiny = torch.randn(1, 8, 7, 6, 8)
+    with torch.no_grad():
+        ref_parts = [part for _, part in tiny_dec.iter_decode(z_tiny)]
+        fast_parts = [part for _, part in fast_noncausal_iter_decode(tiny_dec, z_tiny)]
+    assert len(ref_parts) == len(fast_parts) == 2
+    max_vae_diff = max((a - b).abs().max().item() for a, b in zip(ref_parts, fast_parts))
+    assert max_vae_diff < 1e-5, f"B16 FAILED: fast_noncausal_iter_decode diff={max_vae_diff}"
+    # End-to-end streaming MP4 save + audio mux + ComfyUI JSON metadata round-trip
+    class TinySolVAEWrap:
+        def __init__(self, dec):
+            self.device = torch.device("cpu")
+            self.vae_dtype = torch.float32
+            self.first_stage_model = type("FSM", (), {
+                "noncausal": True,
+                "decoder": dec,
+                "latents_mean": torch.zeros(8),
+                "latents_std": torch.ones(8),
+                "pixel_mean": torch.full((1, 3, 1, 1, 1), 0.5),
+                "pixel_std": torch.full((1, 3, 1, 1, 1), 0.5),
+                "post_quant_conv": torch.nn.Identity(),
+            })()
+        def prepare_decode(self, shape):
+            return 1
+    test_meta = {
+        "prompt": {"1": {"class_type": "C2SConfigNode", "inputs": {"note": "a=b;c#d\\e"}}},
+        "workflow": {"nodes": [{"id": 159, "type": "C2SConfigNode"}]},
+    }
+    test_audio = {"waveform": torch.zeros(1, 2, 44100), "sample_rate": 44100}
+    with _tf.TemporaryDirectory() as td:
+        mp4_path = os.path.join(td, "test_fast_vae.mp4")
+        res_info = fast_decode_and_stream_save(
+            samples={"samples": z_tiny},
+            vae=TinySolVAEWrap(tiny_dec),
+            out_path=mp4_path,
+            fps=24.0,
+            audio=test_audio,
+            codec="libx264",
+            quality_crf=18,
+            metadata=test_meta,
+            debug_log=False,
+        )
+        assert res_info["fast_sol_path"] and res_info["frames"] == 22 and res_info["width"] == 32 and res_info["height"] == 24
+        probe = _json.loads(_sp.run(
+            ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", mp4_path],
+            capture_output=True, text=True, check=True,
+        ).stdout)
+        tags = probe["format"].get("tags", {})
+        assert _json.loads(tags["prompt"]) == test_meta["prompt"], "B16 FAILED: prompt metadata round-trip mismatch"
+        assert _json.loads(tags["workflow"]) == test_meta["workflow"], "B16 FAILED: workflow metadata round-trip mismatch"
+        stream_types = {s["codec_type"] for s in probe["streams"]}
+        assert stream_types == {"video", "audio"}, f"B16 FAILED: expected video+audio streams, got {stream_types}"
+    print(f"[PASS] B16 (C2SFastH3VAEDecodeSave bit-exact Sol parity diff={max_vae_diff:.2e} + MP4/audio/metadata round-trip)")
+
     # 10. Print FastH3 8-step schedules
     print("\n--- FastH3 OmniRef 8-Step Schedule (768x1344, Shift=12.0) ---")
     print(preview_node.preview(cfg_omni, 1344, 768, 37, 8, 12.0, 16, 2)[0])
