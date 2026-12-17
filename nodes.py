@@ -34,6 +34,7 @@ from .c2s.spectral_ops import (
 from .c2s.state import C2SRuntimeState
 from .c2s.sampler import sample_c2s
 from .c2s.fast_vae import fast_decode_and_stream_save
+from .c2s.derope import derope_and_stream_save
 
 try:
     import comfy.samplers
@@ -1470,12 +1471,346 @@ class C2SFastH3VAEDecodeSave:
         }
 
 
+class C2SH3DeRopeSave:
+    DESCRIPTION = (
+        "Fast Latent Burst Temporal De-Rope + Sol-H3-VAE NVENC Save for MiniMax H3 / FastH3. "
+        "Toggle 'enable_derope' off for a 6s fast Sol-VAE NVENC save; toggle on to locate the peak high-jerk "
+        "fast-motion burst directly in latent space (0s vae.encode!), smoothly dilate ONLY that ~2.3s burst onto "
+        "a 5k+2 slow-motion clock, run a 3-step collar-anchored PDD-32 V2V pass (~20-25s), splice seamlessly back "
+        "into the pass-1 latent, and stream ONE single BT.709 High-profile NVENC MP4 with untouched real-time audio."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "samples": (
+                    "LATENT",
+                    {
+                        "tooltip": "Pass-1 MiniMax H3 AV NestedTensor latent (from SamplerCustomAdvanced).",
+                    },
+                ),
+                "guider": (
+                    "GUIDER",
+                    {
+                        "tooltip": "The SAME BasicGuider used for pass-1 sampling (provides model + prompt/ref conditioning for pass 2).",
+                    },
+                ),
+                "model": (
+                    "MODEL",
+                    {
+                        "tooltip": "The patched MiniMax H3 / FastH3 model (used to read shift_video and pdd_steps for pass 2's exact PDD-32 schedule).",
+                    },
+                ),
+                "vae": (
+                    "VAE",
+                    {
+                        "tooltip": "MiniMax H3 Video VAE — strongly recommend 'minimax_h3_sol_vae_int8_convrot.safetensors' (~3.5-4x faster for both pass-1 and pass-2 decodes).",
+                    },
+                ),
+                "enable_derope": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Enable/disable the temporal de-rope V2V pass. Off = zero overhead, saves pass 1 directly via Fast Sol-VAE NVENC.",
+                    },
+                ),
+                "filename_prefix": (
+                    "STRING",
+                    {
+                        "default": "h3_c2s_derope",
+                        "tooltip": "Output filename prefix inside ComfyUI's output directory.",
+                    },
+                ),
+                "fps": (
+                    "FLOAT",
+                    {
+                        "default": 24.0,
+                        "min": 1.0,
+                        "max": 120.0,
+                        "step": 1.0,
+                        "tooltip": "Output video frame rate (24.0 for MiniMax H3 / FastH3).",
+                    },
+                ),
+            },
+            "optional": {
+                "audio": (
+                    "AUDIO",
+                    {
+                        "tooltip": "Optional pre-decoded AUDIO to mux cleanly in real time into the saved MP4.",
+                    },
+                ),
+                "audio_vae": (
+                    "VAE",
+                    {
+                        "tooltip": "Optional MiniMax H3 Audio VAE (`minimax_h3_audio_vae_fp32.safetensors`): decodes real-time pass-1 audio for final muxing.",
+                    },
+                ),
+                "derope_mode": (
+                    ["fast_latent_burst", "full_pixel_v2v"],
+                    {
+                        "default": "fast_latent_burst",
+                        "advanced": True,
+                        "tooltip": (
+                            "'fast_latent_burst' (default, ~8-10x faster, ~20-25s): dilates ONLY the peak fast-motion burst "
+                            "directly in latent space (0s vae.encode) with collar-anchored denoise_mask for seamless splicing. "
+                            "'full_pixel_v2v': legacy full-clip pixel decode -> repeat -> vae.encode -> full V2V (~200s on 10s 2MP)."
+                        ),
+                    },
+                ),
+                "max_burst_tokens": (
+                    "INT",
+                    {
+                        "default": 17,
+                        "min": 7,
+                        "max": 47,
+                        "step": 5,
+                        "advanced": True,
+                        "tooltip": (
+                            "Max latent tokens in the localized burst window for 'fast_latent_burst' (17 tokens ≈ 2.3s "
+                            "including 2+2 locked collar tokens -> dilates to 27 tokens, ~20s pass 2; 22 ≈ 3.0s -> 32 tokens)."
+                        ),
+                    },
+                ),
+                "inject": (
+                    "FLOAT",
+                    {
+                        "default": 0.45,
+                        "min": 0.15,
+                        "max": 0.9,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": "Pass-2 V2V denoise strength on the time-stretched burst. 0.45 = crisp de-smearing locked to pass-1 lighting/identity; 0.55-0.65 = freer re-synthesis.",
+                    },
+                ),
+                "steps": (
+                    "INT",
+                    {
+                        "default": 6,
+                        "min": 4,
+                        "max": 32,
+                        "step": 1,
+                        "advanced": True,
+                        "tooltip": "Base step count for pass-2 schedule; actual pass-2 steps = max(2, round(steps * inject)) (default 6 * 0.45 = 3 exact PDD-32 tail steps).",
+                    },
+                ),
+                "schedule_mode": (
+                    PDD32_SCHEDULE_MODES,
+                    {
+                        "default": "pdd32_detail_tail",
+                        "advanced": True,
+                        "tooltip": "Exact PDD-32 sigma schedule for pass-2 partial denoise ('pdd32_detail_tail' recommended to avoid color shift).",
+                    },
+                ),
+                "pass2_solver": (
+                    ["euler", "er_sde", "gradient_estimation", "dpmpp_2m", "res_multistep"],
+                    {
+                        "default": "euler",
+                        "advanced": True,
+                        "tooltip": "Pass-2 V2V solver ('euler' cleanest on PDD-32; 'er_sde' uses gentle tapered noise 0.65 -> 0.0 for organic micro-texture).",
+                    },
+                ),
+                "seed": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 0xFFFFFFFFFFFFFFFF,
+                        "control_after_generate": False,
+                        "advanced": True,
+                        "tooltip": "Noise seed for the pass-2 de-rope V2V refinement.",
+                    },
+                ),
+                "q": (
+                    "FLOAT",
+                    {
+                        "default": 0.80,
+                        "min": 0.50,
+                        "max": 0.98,
+                        "step": 0.01,
+                        "advanced": True,
+                        "tooltip": "Latent jerk quantile threshold for flagging 'too fast' frames. Higher (0.82-0.88) = tighter/faster bursts only; lower (0.72-0.78) = catches more motion.",
+                    },
+                ),
+                "d_max": (
+                    "INT",
+                    {
+                        "default": 3,
+                        "min": 2,
+                        "max": 6,
+                        "step": 1,
+                        "advanced": True,
+                        "tooltip": "Maximum frame hold multiplier on the highest-jerk frames (3 is fast & clean for 10s clips; 4 for intense 5s bursts).",
+                    },
+                ),
+                "bridge": (
+                    "INT",
+                    {
+                        "default": 8,
+                        "min": 0,
+                        "max": 20,
+                        "step": 1,
+                        "advanced": True,
+                        "tooltip": "Fill short hold=1 gaps (<= bridge frames) inside a fast burst to prevent mid-motion pacing hiccups (0 = off).",
+                    },
+                ),
+                "max_dilation": (
+                    "FLOAT",
+                    {
+                        "default": 1.8,
+                        "min": 1.1,
+                        "max": 3.0,
+                        "step": 0.1,
+                        "advanced": True,
+                        "tooltip": "Safety cap on total dilated clip length (1.8x keeps a 10s 2MP clip <= ~17s so pass 2 stays fast and inside H3's clean temporal window).",
+                    },
+                ),
+                "codec": (
+                    ["h264_nvenc", "hevc_nvenc", "av1_nvenc", "libx264"],
+                    {
+                        "default": "h264_nvenc",
+                        "advanced": True,
+                        "tooltip": "Hardware/CPU video encoder ('h264_nvenc' default, BT.709 High profile, 0% CUDA SM contention).",
+                    },
+                ),
+                "quality_crf": (
+                    "INT",
+                    {
+                        "default": 17,
+                        "min": 10,
+                        "max": 35,
+                        "step": 1,
+                        "advanced": True,
+                        "tooltip": "Constant-quality factor (NVENC -cq / x264 -crf). 17 = visually lossless, 19-20 = smaller files.",
+                    },
+                ),
+                "debug_log": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "advanced": True,
+                        "tooltip": "Print detailed De-Rope dilation stats and pass-1/pass-2/decode timing to the ComfyUI console.",
+                    },
+                ),
+            },
+            "hidden": {
+                "prompt": "PROMPT",
+                "extra_pnginfo": "EXTRA_PNGINFO",
+            },
+        }
+
+    RETURN_TYPES = ("STRING", "STRING")
+    RETURN_NAMES = ("video_path", "derope_report")
+    OUTPUT_TOOLTIPS = (
+        "Absolute path of the saved MP4 file (also previewed inline in ComfyUI).",
+        "Human-readable summary of dilation ratio, held frames, and stage timings.",
+    )
+    OUTPUT_NODE = True
+    FUNCTION = "derope_and_save"
+    CATEGORY = "sampling/C2S Diffusion"
+
+    def derope_and_save(
+        self,
+        samples: Dict[str, Any],
+        guider: Any,
+        model: Any,
+        vae: Any,
+        enable_derope: bool = True,
+        filename_prefix: str = "h3_c2s_derope",
+        fps: float = 24.0,
+        audio: Optional[Dict[str, Any]] = None,
+        audio_vae: Optional[Any] = None,
+        derope_mode: str = "fast_latent_burst",
+        max_burst_tokens: int = 17,
+        inject: float = 0.45,
+        steps: int = 6,
+        schedule_mode: str = "pdd32_detail_tail",
+        pass2_solver: str = "euler",
+        seed: int = 0,
+        q: float = 0.80,
+        d_max: int = 3,
+        bridge: int = 8,
+        max_dilation: float = 1.8,
+        codec: str = "h264_nvenc",
+        quality_crf: int = 17,
+        debug_log: bool = True,
+        prompt: Optional[Dict[str, Any]] = None,
+        extra_pnginfo: Optional[Dict[str, Any]] = None,
+    ):
+        import os
+        import folder_paths
+        from comfy.cli_args import args as comfy_args
+
+        raw_samples = samples["samples"]
+        if is_nested_latent(raw_samples):
+            _, vid_t = find_visual_part(raw_samples)
+        else:
+            vid_t = raw_samples
+        est_h = int(vid_t.shape[-2]) * 16 if vid_t.ndim >= 4 else 1088
+        est_w = int(vid_t.shape[-1]) * 16 if vid_t.ndim >= 4 else 1920
+
+        full_output_folder, filename, counter, subfolder, _ = folder_paths.get_save_image_path(
+            filename_prefix,
+            folder_paths.get_output_directory(),
+            est_w,
+            est_h,
+        )
+        file = f"{filename}_{counter:05}_.mp4"
+        out_path = os.path.join(full_output_folder, file)
+
+        metadata: Optional[Dict[str, Any]] = None
+        if not getattr(comfy_args, "disable_metadata", False):
+            md: Dict[str, Any] = {}
+            if extra_pnginfo is not None:
+                md.update(extra_pnginfo)
+            if prompt is not None:
+                md["prompt"] = prompt
+            if md:
+                metadata = md
+
+        _, report = derope_and_stream_save(
+            samples=samples,
+            guider=guider,
+            model=model,
+            vae=vae,
+            out_path=out_path,
+            enable_derope=enable_derope,
+            fps=fps,
+            seed=seed,
+            steps=steps,
+            inject=inject,
+            schedule_mode=schedule_mode,
+            pass2_solver=pass2_solver,
+            q=q,
+            d_max=d_max,
+            bridge=bridge,
+            max_dilation=max_dilation,
+            derope_mode=derope_mode,
+            max_burst_tokens=max_burst_tokens,
+            audio=audio,
+            audio_vae=audio_vae,
+            codec=codec,
+            quality_crf=quality_crf,
+            metadata=metadata,
+            debug_log=debug_log,
+        )
+
+        return {
+            "ui": {
+                "images": [{"filename": file, "subfolder": subfolder, "type": "output"}],
+                "animated": (True,),
+            },
+            "result": (out_path, report),
+        }
+
+
 NODE_CLASS_MAPPINGS = {
     "C2SConfigNode": C2SConfigNode,
     "C2SModelPatcher": C2SModelPatcher,
     "C2SSamplerNode": C2SSamplerNode,
     "C2SPDD32SchedulerNode": C2SPDD32SchedulerNode,
     "C2SFastH3VAEDecodeSave": C2SFastH3VAEDecodeSave,
+    "C2SH3DeRopeSave": C2SH3DeRopeSave,
     "C2SPowerSpectrumFit": C2SPowerSpectrumFit,
     "C2SSchedulePreview": C2SSchedulePreview,
 }
@@ -1486,6 +1821,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "C2SSamplerNode": "C2S Progressive Sampler",
     "C2SPDD32SchedulerNode": "C2S PDD-32 / Flow Scheduler",
     "C2SFastH3VAEDecodeSave": "C2S Fast H3 VAE Decode & Save (NVENC)",
+    "C2SH3DeRopeSave": "C2S H3 De-Rope & Save (NVENC)",
     "C2SPowerSpectrumFit": "C2S Fit Power Spectrum (Latent)",
     "C2SSchedulePreview": "C2S Schedule Preview",
 }

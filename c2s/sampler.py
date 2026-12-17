@@ -430,8 +430,16 @@ def _gradient_estimation_step(
     return x_next, d
 
 
-def _er_sde_noise_scaler(lam: float) -> float:
-    return lam * (math.exp(lam ** 0.3) + 10.0)
+def _er_sde_noise_scaler(lam: float, churn_c: float = 1.0) -> float:
+    """
+    Variance-preserving ER-SDE noise scaler phi_c(lambda).
+    - churn_c == 1.0 -> lambda * (exp(lambda^0.3) + 10)  (exact ComfyUI sample_er_sde)
+    - churn_c == 0.0 -> lambda                          (exact deterministic ODE, zero variance mismatch)
+    - 0 < churn_c < 1 -> smooth SDE-to-ODE interpolation preserving marginal sigma_t EXACTLY at every step.
+    """
+    if churn_c <= 0.0:
+        return lam
+    return lam * (1.0 + churn_c * (math.exp(lam ** 0.3) + 9.0))
 
 
 def _er_sde_step(
@@ -451,6 +459,8 @@ def _er_sde_step(
     """
     Extended Reverse-Time SDE solver (VP/CONST ER-SDE-Solver-1/2/3, arXiv:2309.06169).
     Uses float64 scalar coefficients to remain numerically stable at sigma=1.0 on CONST flow models.
+    When s_noise in [0, 1], scales the ER-SDE noise-scaler phi_c(lambda) instead of blindly attenuating
+    the Brownian term, so marginal noise std == sigma_next EXACTLY (preventing under-noised speckles).
     """
     if sigma_next <= 1e-6 or sigma_cur <= 1e-6:
         return denoised, None, 0.0
@@ -468,9 +478,23 @@ def _er_sde_step(
         lam_s = max(sigma_cur, 1e-6)
         lam_t = max(sigma_next, 1e-6)
 
+    # Variance-preserving churn control for s_noise in [0, 1]:
+    # s_noise == 1.0 -> churn_c = 1.0, noise_mult = 1.0 (bit-exact ComfyUI sample_er_sde)
+    # 0 <= s_noise < 1 -> churn_c = s_noise^2, noise_mult = 1.0 (exact marginal sigma_t)
+    # s_noise > 1 -> churn_c = 1.0, noise_mult = s_noise (intentional over-noising)
+    if s_noise <= 0.0:
+        churn_c = 0.0
+        noise_mult = 0.0
+    elif s_noise <= 1.0:
+        churn_c = s_noise * s_noise
+        noise_mult = 1.0
+    else:
+        churn_c = 1.0
+        noise_mult = s_noise
+
     r_alpha = alpha_t / alpha_s
-    ns_s = _er_sde_noise_scaler(lam_s)
-    ns_t = _er_sde_noise_scaler(lam_t)
+    ns_s = _er_sde_noise_scaler(lam_s, churn_c)
+    ns_t = _er_sde_noise_scaler(lam_t, churn_c)
     r = ns_t / max(ns_s, 1e-30)
 
     # Stage 1
@@ -487,7 +511,7 @@ def _er_sde_step(
         s_u_int = 0.0
         for k in range(n_pts):
             lp = lam_t + k * step_lam
-            sp = _er_sde_noise_scaler(max(lp, 1e-12))
+            sp = _er_sde_noise_scaler(max(lp, 1e-12), churn_c)
             inv_sp = 1.0 / sp
             s_int += inv_sp
             s_u_int += (lp - lam_s) * inv_sp
@@ -514,10 +538,10 @@ def _er_sde_step(
                 lambda tx, tdd, todd: tx + (c3 * inv_dlam2) * (tdd - todd),
             )
 
-    if s_noise > 0.0:
+    if noise_mult > 0.0 and churn_c > 0.0:
         var = lam_t * lam_t - (lam_s * r) ** 2
         if var > 0.0:
-            noise_coeff = alpha_t * s_noise * math.sqrt(var)
+            noise_coeff = alpha_t * noise_mult * math.sqrt(var)
             eps = _randn_like_seeded(x_next, step_seed)
             x_next = _apply_binary(x_next, eps, lambda tx, te: tx + noise_coeff * te)
 

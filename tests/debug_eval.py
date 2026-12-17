@@ -503,6 +503,20 @@ def main():
         c2s_config=cfg_omni, ode_solver="er_sde", er_sde_noise=0.8, er_sde_noise_end=0.0, er_sde_max_stage=2,
     )
     assert torch.isfinite(o_taper.unbind()[0]).all() and not torch.equal(o_const.unbind()[0], o_taper.unbind()[0])
+    # Verify variance-preserving ER-SDE taper keeps std(x_t) == sigma_t (zero under-noising!)
+    from ComfyUI_C2S_Diffusion.c2s.sampler import _er_sde_step
+    x_var = torch.randn(1, 24, 8, 16, 16)
+    z_zero = torch.zeros_like(x_var)
+    sigs_v = [float(s) for s in sigs_12]
+    for si in range(len(sigs_v) - 2):
+        frac = si / max(1, len(sigs_v) - 3)
+        sn = 0.8 + (0.0 - 0.8) * frac
+        x_var, _, _ = _er_sde_step(
+            x_var, z_zero, sigs_v[si], sigs_v[si + 1], True,
+            None, None, None, None, 1, sn, 900 + si,
+        )
+        ratio_std = float(x_var.std().item()) / sigs_v[si + 1]
+        assert abs(ratio_std - 1.0) < 0.03, f"B15 FAILED: ER-SDE taper variance drift at step {si}: std/sigma={ratio_std:.4f}"
     # Verify node auto-reads shift from model_options
     dummy_m = type("DM", (), {"model_options": {"transformer_options": {"minimax_h3_sigma_shift_video": 12.0}}})()
     (node_sigs,) = pdd_node.get_sigmas(dummy_m, "pdd32_detail_tail", 8)
@@ -571,6 +585,110 @@ def main():
         stream_types = {s["codec_type"] for s in probe["streams"]}
         assert stream_types == {"video", "audio"}, f"B16 FAILED: expected video+audio streams, got {stream_types}"
     print(f"[PASS] B16 (C2SFastH3VAEDecodeSave bit-exact Sol parity diff={max_vae_diff:.2e} + MP4/audio/metadata round-trip)")
+
+    # 9g. Regression check B17: C2SH3DeRopeSave fast_latent_burst (0s vae.encode, collar-anchored denoise_mask) + full_pixel_v2v
+    from ComfyUI_C2S_Diffusion.c2s.derope import (
+        compute_latent_jerk_hold_map,
+        compute_latent_burst_plan,
+        _dilate_latent_smooth,
+        _stretch_audio_latent_to_holds,
+        derope_and_stream_save,
+    )
+    # 10s-shaped latent (T=72) with a sharp fast-motion burst in the middle (tokens 28..35)
+    z_10s = torch.zeros(1, 24, 72, 4, 4)
+    for t_i in range(28, 36):
+        z_10s[:, :, t_i] = ((-1) ** t_i) * 5.0
+    bplan = compute_latent_burst_plan(z_10s, q=0.80, d_max=3, max_dilation=1.8, max_burst_tokens=17, collar=2)
+    assert not bplan["skipped"], f"B17 FAILED: latent burst skipped ({bplan})"
+    assert bplan["T_win"] == 17 and bplan["c_left"] == 2 and bplan["c_right"] == 2
+    assert (bplan["T_dil"] - 2) % 5 == 0 and 17 < bplan["T_dil"] <= 27, f"B17 FAILED: bad T_dil {bplan['T_dil']}"
+    # Verify smooth dilation is bit-exact at keep_tok_idx
+    z_slice = torch.randn(1, 24, 17, 4, 4)
+    z_dil_check = _dilate_latent_smooth(z_slice, bplan["keep_tok_idx"], bplan["T_dil"])
+    keep_t_chk = torch.from_numpy(bplan["keep_tok_idx"])
+    assert (z_dil_check.index_select(2, keep_t_chk) - z_slice).abs().max().item() < 1e-6, "B17 FAILED: keep_tok_idx not identity"
+    # Verify calm scene auto-skips in both planners
+    z_calm = torch.linspace(0.0, 1.0, 37).view(1, 1, 37, 1, 1).expand(1, 24, 37, 4, 4).clone()
+    assert compute_latent_burst_plan(z_calm)["skipped"], "B17 FAILED: calm scene not skipped in fast_latent_burst"
+    _, _, calm_info = compute_latent_jerk_hold_map(z_calm, n_frames=124)
+    assert calm_info["skipped"], "B17 FAILED: calm scene not skipped in full_pixel_v2v"
+    # Verify legacy pixel planner + audio stretch
+    z_burst = torch.zeros(1, 24, 37, 4, 4)
+    for t_i in range(14, 23):
+        z_burst[:, :, t_i] = ((-1) ** t_i) * 5.0
+    holds, keep_idx, jinfo = compute_latent_jerk_hold_map(z_burst, n_frames=124, q=0.75, d_max=3, bridge=8, max_dilation=1.8)
+    dil_len = int(holds.sum())
+    assert not jinfo["skipped"] and (dil_len - 5) % 17 == 0 and dil_len > 124
+    aud_str = _stretch_audio_latent_to_holds(torch.randn(1, 32, 2, 207), holds, dil_len, 24.0)
+    assert aud_str.shape == (1, 32, 2, int(round(dil_len / 24.0 * 40.0)))
+    # End-to-end real ComfyUI MiniMaxH3 PDD-32 + CFGGuider + collar-anchored fast_latent_burst & legacy full_pixel_v2v
+    import comfy.supported_models, comfy.model_patcher, comfy.nested_tensor, comfy.samplers
+    mcfg_dr = comfy.supported_models.MiniMaxH3({
+        "image_model": "minimax_h3", "in_channels": 24, "out_channels": 24,
+        "hidden_size": 64, "num_heads": 4, "depth": 2, "text_dim": 64,
+        "audio_channels": 32, "audio_time_factor": 4, "pdd_steps": 32,
+    })
+    m_dr = mcfg_dr.get_model({}, device=torch.device("cpu"))
+    for prm in m_dr.parameters():
+        torch.nn.init.normal_(prm, 0.0, 0.02)
+    p_dr = comfy.model_patcher.ModelPatcher(m_dr, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+    c2s_dr_cfg = cfg_node.create_config(
+        preset="FastH3 OmniRef 8-Step — Ultra-Clean (0.65x floor)",
+        use_preset_hyperparams=True, delta=1e-4, eta=0.25, min_spatial_scale=0.65, min_temporal_scale=1.0,
+        stage_mode="continuous", enable_coarse=True, enable_sparse=True, attention_backend="auto",
+        vsa_mode="auto_defer", use_timestep_alignment=True, debug_log=False,
+    )[0]
+    (patched_dr,) = patch_node.patch_model(p_dr, c2s_dr_cfg)
+    g_dr = comfy.samplers.CFGGuider(patched_dr)
+    cond_dr = [[torch.randn(1, 4, 64), {}]]
+    g_dr.set_conds(cond_dr, cond_dr)
+    g_dr.set_cfg(1.0)
+    tiny_sol_24 = NonCausalViT3DDecoder(
+        patch_size=4, patch_size_t=4, in_channels=24, out_channels=3,
+        num_layers=1, heads=2, dim_head=32, window=4, block=5, time_shift=2, frames_to_trim=3,
+    ).eval()
+    class TinyDRSolVAE:
+        device = torch.device("cpu")
+        vae_dtype = torch.float32
+        encode_calls = 0
+        first_stage_model = type("FSM", (), {
+            "noncausal": True, "encoder": True, "decoder": tiny_sol_24,
+            "latents_mean": torch.zeros(24), "latents_std": torch.ones(24),
+            "pixel_mean": torch.full((1, 3, 1, 1, 1), 0.5), "pixel_std": torch.full((1, 3, 1, 1, 1), 0.5),
+            "post_quant_conv": torch.nn.Identity(),
+            "decode_output_shape": lambda self, sh: (sh[0], 3, sh[2] * 4 - 3 * -(-sh[2] // 5), sh[3] * 4, sh[4] * 4),
+        })()
+        def prepare_decode(self, shape): return 1
+        def encode(self, frames):
+            self.encode_calls += 1
+            f_n = int(frames.shape[0])
+            t_lat = max(2, (f_n - 5) // 17 * 5 + 2)
+            return torch.zeros(1, 24, t_lat, int(frames.shape[1]) // 4, int(frames.shape[2]) // 4)
+    z_v22 = torch.zeros(1, 24, 22, 4, 4)
+    for t_i in range(8, 14):
+        z_v22[:, :, t_i] = ((-1) ** t_i) * 6.0
+    z_a22 = torch.zeros(1, 32, 2, 122)
+    with _tf.TemporaryDirectory() as td:
+        vae_fast = TinyDRSolVAE()
+        flb_mp4 = os.path.join(td, "derope_fast_latent_burst.mp4")
+        flb_info, flb_rep = derope_and_stream_save(
+            samples={"samples": comfy.nested_tensor.NestedTensor([z_v22, z_a22])},
+            guider=g_dr, model=patched_dr, vae=vae_fast,
+            out_path=flb_mp4, enable_derope=True, fps=24.0, seed=42,
+            steps=6, inject=0.45, schedule_mode="pdd32_detail_tail", pass2_solver="euler",
+            q=0.75, d_max=3, max_dilation=1.8, derope_mode="fast_latent_burst", max_burst_tokens=12,
+            codec="libx264", debug_log=False,
+        )
+        assert vae_fast.encode_calls == 0, f"B17 FAILED: fast_latent_burst called vae.encode {vae_fast.encode_calls} times!"
+        assert flb_info["frames"] == 73 and flb_info["dilated_tokens"] > 12 and flb_info["fast_sol_path"], f"B17 FLB FAILED: {flb_info}"
+        off_mp4 = os.path.join(td, "derope_off.mp4")
+        off_info, _ = derope_and_stream_save(
+            samples={"samples": comfy.nested_tensor.NestedTensor([z_v22, z_a22])},
+            guider=g_dr, model=patched_dr, vae=TinyDRSolVAE(),
+            out_path=off_mp4, enable_derope=False, fps=24.0, codec="libx264", debug_log=False,
+        )
+        assert off_info["frames"] == 73 and off_info["fast_sol_path"], f"B17 OFF FAILED: {off_info}"
+    print(f"[PASS] B17 (C2SH3DeRopeSave fast_latent_burst 0-encode + collar denoise_mask + real MiniMaxH3 PDD-32: {flb_rep})")
 
     # 10. Print FastH3 8-step schedules
     print("\n--- FastH3 OmniRef 8-Step Schedule (768x1344, Shift=12.0) ---")
