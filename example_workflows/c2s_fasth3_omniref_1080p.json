@@ -1,5 +1,5 @@
 {
-  "id": "8a66018f-73b2-450d-8629-3616e932b0e6",
+  "id": "25970e16-9fb2-46be-b6ef-e13709e52853",
   "revision": 0,
   "last_node_id": 161,
   "last_link_id": 31,
@@ -8,12 +8,12 @@
       "id": 92,
       "type": "SaveVideo",
       "pos": [
-        4029.0906250000003,
-        130
+        4050,
+        150
       ],
       "size": [
-        270,
-        106
+        300,
+        150
       ],
       "flags": {},
       "order": 25,
@@ -24,52 +24,13 @@
       },
       "inputs": [
         {
-          "localized_name": "video",
           "name": "video",
           "type": "VIDEO",
           "link": 1
-        },
-        {
-          "localized_name": "filename_prefix",
-          "name": "filename_prefix",
-          "type": "STRING",
-          "widget": {
-            "name": "filename_prefix"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "format",
-          "name": "format",
-          "type": "COMFY_DYNAMICCOMBO_V3",
-          "widget": {
-            "name": "format"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "codec",
-          "name": "format.codec",
-          "type": "COMFY_DYNAMICCOMBO_V3",
-          "widget": {
-            "name": "format.codec"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "codec",
-          "name": "codec",
-          "shape": 7,
-          "type": "COMFY_DYNAMICCOMBO_V3",
-          "widget": {
-            "name": "codec"
-          },
-          "link": null
         }
       ],
       "outputs": [
         {
-          "localized_name": "video",
           "name": "video",
           "type": "VIDEO",
           "links": null
@@ -93,10 +54,10 @@
       "type": "ResolutionSelector",
       "pos": [
         100,
-        130
+        150
       ],
       "size": [
-        270,
+        300,
         150
       ],
       "flags": {},
@@ -107,48 +68,9 @@
         "ver": "0.49.0",
         "Node name for S&R": "ResolutionSelector"
       },
-      "inputs": [
-        {
-          "localized_name": "aspect_ratio",
-          "name": "aspect_ratio",
-          "type": "COMBO",
-          "widget": {
-            "name": "aspect_ratio"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "megapixels",
-          "name": "megapixels",
-          "type": "FLOAT",
-          "widget": {
-            "name": "megapixels"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "multiple",
-          "name": "multiple",
-          "type": "INT",
-          "widget": {
-            "name": "multiple"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "preview",
-          "name": "preview",
-          "shape": 7,
-          "type": "RESOLUTION_PREVIEW",
-          "widget": {
-            "name": "preview"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "width",
           "name": "width",
           "type": "INT",
           "links": [
@@ -156,7 +78,6 @@
           ]
         },
         {
-          "localized_name": "height",
           "name": "height",
           "type": "INT",
           "links": [
@@ -181,11 +102,11 @@
       "type": "VAELoader",
       "pos": [
         100,
-        410
+        400
       ],
       "size": [
-        270,
-        58
+        300,
+        100
       ],
       "flags": {},
       "order": 1,
@@ -195,20 +116,9 @@
         "ver": "0.49.0",
         "Node name for S&R": "VAELoader"
       },
-      "inputs": [
-        {
-          "localized_name": "vae_name",
-          "name": "vae_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "vae_name"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "VAE",
           "name": "VAE",
           "type": "VAE",
           "links": [
@@ -229,11 +139,11 @@
       "type": "VAELoader",
       "pos": [
         100,
-        598
+        600
       ],
       "size": [
-        270,
-        58
+        300,
+        100
       ],
       "flags": {},
       "order": 2,
@@ -243,20 +153,9 @@
         "ver": "0.49.0",
         "Node name for S&R": "VAELoader"
       },
-      "inputs": [
-        {
-          "localized_name": "vae_name",
-          "name": "vae_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "vae_name"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "VAE",
           "name": "VAE",
           "type": "VAE",
           "links": [
@@ -276,12 +175,12 @@
       "id": 121,
       "type": "VAEDecodeAudio",
       "pos": [
-        3380.6935546875,
-        130
+        3400,
+        150
       ],
       "size": [
-        164.2388671875,
-        46
+        200,
+        50
       ],
       "flags": {},
       "order": 22,
@@ -293,13 +192,11 @@
       },
       "inputs": [
         {
-          "localized_name": "samples",
           "name": "samples",
           "type": "LATENT",
           "link": 2
         },
         {
-          "localized_name": "vae",
           "name": "vae",
           "type": "VAE",
           "link": 3
@@ -307,7 +204,6 @@
       ],
       "outputs": [
         {
-          "localized_name": "AUDIO",
           "name": "AUDIO",
           "type": "AUDIO",
           "links": [
@@ -320,12 +216,12 @@
       "id": 122,
       "type": "VAEDecode",
       "pos": [
-        3380.6935546875,
-        306
+        3400,
+        300
       ],
       "size": [
-        140,
-        46
+        150,
+        50
       ],
       "flags": {},
       "order": 23,
@@ -337,13 +233,11 @@
       },
       "inputs": [
         {
-          "localized_name": "samples",
           "name": "samples",
           "type": "LATENT",
           "link": 4
         },
         {
-          "localized_name": "vae",
           "name": "vae",
           "type": "VAE",
           "link": 5
@@ -351,7 +245,6 @@
       ],
       "outputs": [
         {
-          "localized_name": "IMAGE",
           "name": "IMAGE",
           "type": "IMAGE",
           "links": [
@@ -365,11 +258,11 @@
       "type": "KSamplerSelect",
       "pos": [
         100,
-        786
+        800
       ],
       "size": [
-        270,
-        58
+        300,
+        100
       ],
       "flags": {},
       "order": 3,
@@ -379,20 +272,9 @@
         "ver": "0.49.0",
         "Node name for S&R": "KSamplerSelect"
       },
-      "inputs": [
-        {
-          "localized_name": "sampler_name",
-          "name": "sampler_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "sampler_name"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "SAMPLER",
           "name": "SAMPLER",
           "type": "SAMPLER",
           "links": null
@@ -409,12 +291,12 @@
       "id": 124,
       "type": "BasicScheduler",
       "pos": [
-        2348.761328125,
-        130
+        2350,
+        150
       ],
       "size": [
-        270,
-        106
+        300,
+        150
       ],
       "flags": {},
       "order": 18,
@@ -426,42 +308,13 @@
       },
       "inputs": [
         {
-          "localized_name": "model",
           "name": "model",
           "type": "MODEL",
           "link": 6
-        },
-        {
-          "localized_name": "scheduler",
-          "name": "scheduler",
-          "type": "COMBO",
-          "widget": {
-            "name": "scheduler"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "steps",
-          "name": "steps",
-          "type": "INT",
-          "widget": {
-            "name": "steps"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "denoise",
-          "name": "denoise",
-          "type": "FLOAT",
-          "widget": {
-            "name": "denoise"
-          },
-          "link": null
         }
       ],
       "outputs": [
         {
-          "localized_name": "SIGMAS",
           "name": "SIGMAS",
           "type": "SIGMAS",
           "links": [
@@ -484,12 +337,12 @@
       "id": 125,
       "type": "SamplerCustomAdvanced",
       "pos": [
-        3068.3296875,
-        130
+        3050,
+        150
       ],
       "size": [
-        212.3638671875,
-        106
+        250,
+        150
       ],
       "flags": {},
       "order": 21,
@@ -501,31 +354,26 @@
       },
       "inputs": [
         {
-          "localized_name": "noise",
           "name": "noise",
           "type": "NOISE",
           "link": 7
         },
         {
-          "localized_name": "guider",
           "name": "guider",
           "type": "GUIDER",
           "link": 8
         },
         {
-          "localized_name": "sampler",
           "name": "sampler",
           "type": "SAMPLER",
           "link": 9
         },
         {
-          "localized_name": "sigmas",
           "name": "sigmas",
           "type": "SIGMAS",
           "link": 10
         },
         {
-          "localized_name": "latent_image",
           "name": "latent_image",
           "type": "LATENT",
           "link": 11
@@ -533,7 +381,6 @@
       ],
       "outputs": [
         {
-          "localized_name": "output",
           "name": "output",
           "type": "LATENT",
           "links": [
@@ -542,7 +389,6 @@
           ]
         },
         {
-          "localized_name": "denoised_output",
           "name": "denoised_output",
           "type": "LATENT",
           "links": null
@@ -553,12 +399,12 @@
       "id": 126,
       "type": "BasicGuider",
       "pos": [
-        2808.761328125,
-        130
+        2800,
+        150
       ],
       "size": [
-        159.568359375,
-        46
+        200,
+        50
       ],
       "flags": {},
       "order": 20,
@@ -570,13 +416,11 @@
       },
       "inputs": [
         {
-          "localized_name": "model",
           "name": "model",
           "type": "MODEL",
           "link": 12
         },
         {
-          "localized_name": "conditioning",
           "name": "conditioning",
           "type": "CONDITIONING",
           "link": 13
@@ -584,7 +428,6 @@
       ],
       "outputs": [
         {
-          "localized_name": "GUIDER",
           "name": "GUIDER",
           "type": "GUIDER",
           "links": [
@@ -598,11 +441,11 @@
       "type": "UNETLoader",
       "pos": [
         100,
-        974
+        950
       ],
       "size": [
-        270,
-        82
+        300,
+        100
       ],
       "flags": {},
       "order": 4,
@@ -612,29 +455,9 @@
         "ver": "0.49.0",
         "Node name for S&R": "UNETLoader"
       },
-      "inputs": [
-        {
-          "localized_name": "unet_name",
-          "name": "unet_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "unet_name"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "weight_dtype",
-          "name": "weight_dtype",
-          "type": "COMBO",
-          "widget": {
-            "name": "weight_dtype"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "MODEL",
           "name": "MODEL",
           "type": "MODEL",
           "links": [
@@ -656,11 +479,11 @@
       "type": "CLIPLoader",
       "pos": [
         100,
-        1186
+        1200
       ],
       "size": [
-        270,
-        106
+        300,
+        150
       ],
       "flags": {},
       "order": 5,
@@ -670,39 +493,9 @@
         "ver": "0.49.0",
         "Node name for S&R": "CLIPLoader"
       },
-      "inputs": [
-        {
-          "localized_name": "clip_name",
-          "name": "clip_name",
-          "type": "COMBO",
-          "widget": {
-            "name": "clip_name"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "type",
-          "name": "type",
-          "type": "COMBO",
-          "widget": {
-            "name": "type"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "device",
-          "name": "device",
-          "shape": 7,
-          "type": "COMBO",
-          "widget": {
-            "name": "device"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "CLIP",
           "name": "CLIP",
           "type": "CLIP",
           "links": [
@@ -726,11 +519,11 @@
       "type": "RandomNoise",
       "pos": [
         100,
-        1422
+        1400
       ],
       "size": [
-        270,
-        82
+        300,
+        100
       ],
       "flags": {},
       "order": 6,
@@ -740,20 +533,9 @@
         "ver": "0.49.0",
         "Node name for S&R": "RandomNoise"
       },
-      "inputs": [
-        {
-          "localized_name": "noise_seed",
-          "name": "noise_seed",
-          "type": "INT",
-          "widget": {
-            "name": "noise_seed"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "NOISE",
           "name": "NOISE",
           "type": "NOISE",
           "links": [
@@ -762,11 +544,11 @@
         }
       ],
       "widgets_values": [
-        87810657189914,
+        700282278318260,
         "randomize"
       ],
       "widgets_values_named": {
-        "noise_seed": 87810657189914,
+        "noise_seed": 700282278318260,
         "control_after_generate": "randomize"
       }
     },
@@ -774,12 +556,12 @@
       "id": 130,
       "type": "CreateVideo",
       "pos": [
-        3644.9324218750003,
-        130
+        3650,
+        150
       ],
       "size": [
-        284.158203125,
-        174
+        300,
+        200
       ],
       "flags": {},
       "order": 24,
@@ -791,71 +573,19 @@
       },
       "inputs": [
         {
-          "localized_name": "images",
           "name": "images",
           "type": "IMAGE",
           "link": 14
         },
         {
-          "localized_name": "fps",
-          "name": "fps",
-          "type": "FLOAT",
-          "widget": {
-            "name": "fps"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "audio",
           "name": "audio",
           "shape": 7,
           "type": "AUDIO",
           "link": 15
-        },
-        {
-          "localized_name": "bit_depth",
-          "name": "bit_depth",
-          "shape": 7,
-          "type": "COMBO",
-          "widget": {
-            "name": "bit_depth"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "color_space",
-          "name": "color_space",
-          "shape": 7,
-          "type": "COMBO",
-          "widget": {
-            "name": "color_space"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "chroma_subsampling",
-          "name": "chroma_subsampling",
-          "shape": 7,
-          "type": "COMBO",
-          "widget": {
-            "name": "chroma_subsampling"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "codec",
-          "name": "codec",
-          "shape": 7,
-          "type": "COMBO",
-          "widget": {
-            "name": "codec"
-          },
-          "link": null
         }
       ],
       "outputs": [
         {
-          "localized_name": "VIDEO",
           "name": "VIDEO",
           "type": "VIDEO",
           "links": [
@@ -883,7 +613,7 @@
       "type": "ComfyMathExpression",
       "pos": [
         600,
-        342
+        350
       ],
       "size": [
         400,
@@ -899,28 +629,17 @@
       },
       "inputs": [
         {
-          "localized_name": "expression",
-          "name": "expression",
-          "type": "STRING",
-          "widget": {
-            "name": "expression"
-          },
-          "link": null
-        },
-        {
           "name": "values",
           "type": "COMFY_AUTOGROW_V3",
           "link": null
         },
         {
-          "localized_name": "a",
           "name": "values.a",
           "shape": 7,
           "type": "FLOAT,INT,BOOLEAN",
           "link": 16
         },
         {
-          "localized_name": "b",
           "name": "values.b",
           "shape": 7,
           "type": "FLOAT,INT,BOOLEAN",
@@ -929,13 +648,11 @@
       ],
       "outputs": [
         {
-          "localized_name": "FLOAT",
           "name": "FLOAT",
           "type": "FLOAT",
           "links": null
         },
         {
-          "localized_name": "INT",
           "name": "INT",
           "type": "INT",
           "links": [
@@ -943,7 +660,6 @@
           ]
         },
         {
-          "localized_name": "BOOL",
           "name": "BOOL",
           "type": "BOOLEAN",
           "links": null
@@ -961,11 +677,11 @@
       "type": "PrimitiveFloat",
       "pos": [
         100,
-        1634
+        1650
       ],
       "size": [
-        270,
-        58
+        300,
+        100
       ],
       "flags": {},
       "order": 7,
@@ -975,20 +691,9 @@
         "ver": "0.49.0",
         "Node name for S&R": "PrimitiveFloat"
       },
-      "inputs": [
-        {
-          "localized_name": "value",
-          "name": "value",
-          "type": "FLOAT",
-          "widget": {
-            "name": "value"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "FLOAT",
           "name": "FLOAT",
           "type": "FLOAT",
           "links": [
@@ -1009,11 +714,11 @@
       "type": "MiniMaxH3ReferenceToVideo",
       "pos": [
         1100,
-        318
+        250
       ],
       "size": [
-        400,
-        324
+        399.9998696862933,
+        399.9999894908135
       ],
       "flags": {},
       "order": 15,
@@ -1025,13 +730,11 @@
       },
       "inputs": [
         {
-          "localized_name": "clip",
           "name": "clip",
           "type": "CLIP",
           "link": 21
         },
         {
-          "localized_name": "prompt",
           "name": "prompt",
           "type": "STRING",
           "widget": {
@@ -1040,7 +743,6 @@
           "link": 17
         },
         {
-          "localized_name": "width",
           "name": "width",
           "type": "INT",
           "widget": {
@@ -1049,7 +751,6 @@
           "link": 18
         },
         {
-          "localized_name": "height",
           "name": "height",
           "type": "INT",
           "widget": {
@@ -1058,7 +759,6 @@
           "link": 19
         },
         {
-          "localized_name": "length",
           "name": "length",
           "type": "INT",
           "widget": {
@@ -1067,23 +767,12 @@
           "link": 20
         },
         {
-          "localized_name": "ref_image_size",
-          "name": "ref_image_size",
-          "type": "COMBO",
-          "widget": {
-            "name": "ref_image_size"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "vae",
           "name": "vae",
           "shape": 7,
           "type": "VAE",
           "link": 22
         },
         {
-          "localized_name": "audio_vae",
           "name": "audio_vae",
           "shape": 7,
           "type": "VAE",
@@ -1095,14 +784,12 @@
           "link": null
         },
         {
-          "localized_name": "ref_image_0",
           "name": "ref_images.ref_image_0",
           "shape": 7,
           "type": "IMAGE",
           "link": 24
         },
         {
-          "localized_name": "ref_image_1",
           "name": "ref_images.ref_image_1",
           "shape": 7,
           "type": "IMAGE",
@@ -1114,7 +801,6 @@
           "link": null
         },
         {
-          "localized_name": "ref_video_0",
           "name": "ref_videos.ref_video_0",
           "shape": 7,
           "type": "IMAGE",
@@ -1126,7 +812,6 @@
           "link": null
         },
         {
-          "localized_name": "ref_video_audio_0",
           "name": "ref_video_audios.ref_video_audio_0",
           "shape": 7,
           "type": "AUDIO",
@@ -1138,7 +823,6 @@
           "link": null
         },
         {
-          "localized_name": "ref_audio_0",
           "name": "ref_audios.ref_audio_0",
           "shape": 7,
           "type": "AUDIO",
@@ -1147,7 +831,6 @@
       ],
       "outputs": [
         {
-          "localized_name": "positive",
           "name": "positive",
           "type": "CONDITIONING",
           "links": [
@@ -1155,7 +838,6 @@
           ]
         },
         {
-          "localized_name": "LATENT",
           "name": "LATENT",
           "type": "LATENT",
           "links": [
@@ -1183,7 +865,7 @@
       "type": "PrimitiveStringMultiline",
       "pos": [
         100,
-        1822
+        1800
       ],
       "size": [
         400,
@@ -1197,20 +879,9 @@
         "ver": "0.49.0",
         "Node name for S&R": "PrimitiveStringMultiline"
       },
-      "inputs": [
-        {
-          "localized_name": "value",
-          "name": "value",
-          "type": "STRING",
-          "widget": {
-            "name": "value"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "STRING",
           "name": "STRING",
           "type": "STRING",
           "links": [
@@ -1231,11 +902,11 @@
       "type": "MiniMaxH3SigmaShift",
       "pos": [
         600,
-        130
+        150
       ],
       "size": [
-        277.2857421875,
-        82
+        300,
+        100
       ],
       "flags": {},
       "order": 11,
@@ -1247,33 +918,13 @@
       },
       "inputs": [
         {
-          "localized_name": "model",
           "name": "model",
           "type": "MODEL",
           "link": 25
-        },
-        {
-          "localized_name": "shift_video",
-          "name": "shift_video",
-          "type": "FLOAT",
-          "widget": {
-            "name": "shift_video"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "shift_audio",
-          "name": "shift_audio",
-          "type": "FLOAT",
-          "widget": {
-            "name": "shift_audio"
-          },
-          "link": null
         }
       ],
       "outputs": [
         {
-          "localized_name": "MODEL",
           "name": "MODEL",
           "type": "MODEL",
           "links": [
@@ -1295,11 +946,11 @@
       "type": "ModelAttentionBackend",
       "pos": [
         1100,
-        130
+        100
       ],
       "size": [
-        270,
-        58
+        300,
+        100
       ],
       "flags": {},
       "order": 14,
@@ -1311,24 +962,13 @@
       },
       "inputs": [
         {
-          "localized_name": "model",
           "name": "model",
           "type": "MODEL",
           "link": 26
-        },
-        {
-          "localized_name": "backend",
-          "name": "attention",
-          "type": "COMBO",
-          "widget": {
-            "name": "attention"
-          },
-          "link": null
         }
       ],
       "outputs": [
         {
-          "localized_name": "model",
           "name": "model",
           "type": "MODEL",
           "links": [
@@ -1348,10 +988,10 @@
       "type": "BlockSparseAttention",
       "pos": [
         1600,
-        130
+        150
       ],
       "size": [
-        270,
+        300,
         250
       ],
       "flags": {},
@@ -1364,96 +1004,13 @@
       },
       "inputs": [
         {
-          "localized_name": "model",
           "name": "model",
           "type": "MODEL",
           "link": 27
-        },
-        {
-          "localized_name": "method",
-          "name": "selection",
-          "type": "COMFY_DYNAMICCOMBO_V3",
-          "widget": {
-            "name": "selection"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "keep_percent",
-          "name": "selection.keep_percent",
-          "type": "FLOAT",
-          "widget": {
-            "name": "selection.keep_percent"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "start_percent",
-          "name": "start_percent",
-          "type": "FLOAT",
-          "widget": {
-            "name": "start_percent"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "end_percent",
-          "name": "end_percent",
-          "type": "FLOAT",
-          "widget": {
-            "name": "end_percent"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "dense_blocks",
-          "name": "dense_blocks",
-          "type": "STRING",
-          "widget": {
-            "name": "dense_blocks"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "min_tokens",
-          "name": "min_tokens",
-          "type": "INT",
-          "widget": {
-            "name": "min_tokens"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "extra_tokens",
-          "name": "extra_tokens",
-          "type": "INT",
-          "widget": {
-            "name": "extra_tokens"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "sink_conditioning",
-          "name": "sink_conditioning",
-          "type": "COMBO",
-          "widget": {
-            "name": "sink_conditioning"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "verbose",
-          "name": "verbose",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "verbose"
-          },
-          "link": null
         }
       ],
       "outputs": [
         {
-          "localized_name": "model",
           "name": "model",
           "type": "MODEL",
           "links": [
@@ -1488,12 +1045,12 @@
       "id": 150,
       "type": "ModelPreviewOverrideKJ",
       "pos": [
-        2348.761328125,
-        366
+        2350,
+        350
       ],
       "size": [
-        360,
-        480
+        400,
+        500
       ],
       "flags": {},
       "order": 19,
@@ -1505,75 +1062,17 @@
       },
       "inputs": [
         {
-          "localized_name": "model",
           "name": "model",
           "type": "MODEL",
           "link": 28
         },
         {
-          "localized_name": "max_resolution",
-          "name": "max_resolution",
-          "type": "INT",
-          "widget": {
-            "name": "max_resolution"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "jpeg_quality",
-          "name": "jpeg_quality",
-          "type": "INT",
-          "widget": {
-            "name": "jpeg_quality"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "suppress_default_preview",
-          "name": "suppress_default_preview",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "suppress_default_preview"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "preview_frames",
-          "name": "preview_frames",
-          "type": "INT",
-          "widget": {
-            "name": "preview_frames"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "preview_fps",
-          "name": "preview_fps",
-          "type": "INT",
-          "widget": {
-            "name": "preview_fps"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "vae",
           "name": "vae",
           "shape": 7,
           "type": "VAE",
           "link": null
         },
         {
-          "localized_name": "tiny_vae",
-          "name": "tiny_vae",
-          "shape": 7,
-          "type": "COMBO",
-          "widget": {
-            "name": "tiny_vae"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "audio_vae",
           "name": "audio_vae",
           "shape": 7,
           "type": "VAE",
@@ -1582,7 +1081,6 @@
       ],
       "outputs": [
         {
-          "localized_name": "MODEL",
           "name": "MODEL",
           "type": "MODEL",
           "links": [
@@ -1614,11 +1112,11 @@
       "type": "LoadImage",
       "pos": [
         100,
-        2152
+        2150
       ],
       "size": [
-        270,
-        102
+        300,
+        150
       ],
       "flags": {},
       "order": 9,
@@ -1628,20 +1126,9 @@
         "ver": "0.49.0",
         "Node name for S&R": "LoadImage"
       },
-      "inputs": [
-        {
-          "localized_name": "image",
-          "name": "image",
-          "type": "COMBO",
-          "widget": {
-            "name": "image"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "IMAGE",
           "name": "IMAGE",
           "type": "IMAGE",
           "links": [
@@ -1649,7 +1136,6 @@
           ]
         },
         {
-          "localized_name": "MASK",
           "name": "MASK",
           "type": "MASK",
           "links": null
@@ -1657,11 +1143,11 @@
       ],
       "title": "Reference image (<Picture 1>)",
       "widgets_values": [
-        "w2c_ref_frame_fasth3_omniref_00522_1796519635438.jpg",
+        "w2c_ref_shared_link_1797210020298.jpg",
         "image"
       ],
       "widgets_values_named": {
-        "image": "w2c_ref_frame_fasth3_omniref_00522_1796519635438.jpg",
+        "image": "w2c_ref_shared_link_1797210020298.jpg",
         "upload": "image"
       }
     },
@@ -1669,12 +1155,12 @@
       "id": 159,
       "type": "C2SConfigNode",
       "pos": [
-        100,
-        2384
+        1700,
+        1200
       ],
       "size": [
-        299.720703125,
-        442
+        300,
+        500
       ],
       "flags": {},
       "order": 10,
@@ -1684,179 +1170,9 @@
         "ver": "9f253237688d24b64ec0f4c574c8da2aec57949a",
         "Node name for S&R": "C2SConfigNode"
       },
-      "inputs": [
-        {
-          "localized_name": "preset",
-          "name": "preset",
-          "type": "COMBO",
-          "widget": {
-            "name": "preset"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "delta",
-          "name": "delta",
-          "type": "FLOAT",
-          "widget": {
-            "name": "delta"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "eta",
-          "name": "eta",
-          "type": "FLOAT",
-          "widget": {
-            "name": "eta"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "min_spatial_scale",
-          "name": "min_spatial_scale",
-          "type": "FLOAT",
-          "widget": {
-            "name": "min_spatial_scale"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "min_temporal_scale",
-          "name": "min_temporal_scale",
-          "type": "FLOAT",
-          "widget": {
-            "name": "min_temporal_scale"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "stage_mode",
-          "name": "stage_mode",
-          "type": "COMBO",
-          "widget": {
-            "name": "stage_mode"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "enable_coarse",
-          "name": "enable_coarse",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "enable_coarse"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "enable_sparse",
-          "name": "enable_sparse",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "enable_sparse"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "attention_backend",
-          "name": "attention_backend",
-          "type": "COMBO",
-          "widget": {
-            "name": "attention_backend"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "vsa_mode",
-          "name": "vsa_mode",
-          "type": "COMBO",
-          "widget": {
-            "name": "vsa_mode"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "use_timestep_alignment",
-          "name": "use_timestep_alignment",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "use_timestep_alignment"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "debug_log",
-          "name": "debug_log",
-          "type": "BOOLEAN",
-          "widget": {
-            "name": "debug_log"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "A_sp_override",
-          "name": "A_sp_override",
-          "shape": 7,
-          "type": "FLOAT",
-          "widget": {
-            "name": "A_sp_override"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "beta_sp_override",
-          "name": "beta_sp_override",
-          "shape": 7,
-          "type": "FLOAT",
-          "widget": {
-            "name": "beta_sp_override"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "A_tm_override",
-          "name": "A_tm_override",
-          "shape": 7,
-          "type": "FLOAT",
-          "widget": {
-            "name": "A_tm_override"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "beta_tm_override",
-          "name": "beta_tm_override",
-          "shape": 7,
-          "type": "FLOAT",
-          "widget": {
-            "name": "beta_tm_override"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "spatial_align",
-          "name": "spatial_align",
-          "shape": 7,
-          "type": "INT",
-          "widget": {
-            "name": "spatial_align"
-          },
-          "link": null
-        },
-        {
-          "localized_name": "cond_token_position",
-          "name": "cond_token_position",
-          "shape": 7,
-          "type": "COMBO",
-          "widget": {
-            "name": "cond_token_position"
-          },
-          "link": null
-        }
-      ],
+      "inputs": [],
       "outputs": [
         {
-          "localized_name": "c2s_config",
           "name": "c2s_config",
           "type": "C2S_CONFIG",
           "links": [
@@ -1866,7 +1182,8 @@
         }
       ],
       "widgets_values": [
-        "FastH3 OmniRef 8-Step \u2014 Quality (4 full-res)",
+        "FastH3 OmniRef 8-Step \u2014 Fast (2 full-res)",
+        true,
         6e-05,
         0.25,
         0.5,
@@ -1886,7 +1203,8 @@
         "auto"
       ],
       "widgets_values_named": {
-        "preset": "FastH3 OmniRef 8-Step \u2014 Quality (4 full-res)",
+        "preset": "FastH3 OmniRef 8-Step \u2014 Fast (2 full-res)",
+        "use_preset_hyperparams": true,
         "delta": 6e-05,
         "eta": 0.25,
         "min_spatial_scale": 0.5,
@@ -1910,12 +1228,12 @@
       "id": 160,
       "type": "C2SModelPatcher",
       "pos": [
-        1970,
-        130
+        1950,
+        150
       ],
       "size": [
-        278.761328125,
-        46
+        300,
+        50
       ],
       "flags": {},
       "order": 17,
@@ -1927,13 +1245,11 @@
       },
       "inputs": [
         {
-          "localized_name": "model",
           "name": "model",
           "type": "MODEL",
           "link": 29
         },
         {
-          "localized_name": "c2s_config",
           "name": "c2s_config",
           "type": "C2S_CONFIG",
           "link": 30
@@ -1941,7 +1257,6 @@
       ],
       "outputs": [
         {
-          "localized_name": "model",
           "name": "model",
           "type": "MODEL",
           "links": [
@@ -1956,11 +1271,11 @@
       "type": "C2SSamplerNode",
       "pos": [
         600,
-        672
+        650
       ],
       "size": [
-        270,
-        58
+        300,
+        100
       ],
       "flags": {},
       "order": 13,
@@ -1972,24 +1287,13 @@
       },
       "inputs": [
         {
-          "localized_name": "c2s_config",
           "name": "c2s_config",
           "type": "C2S_CONFIG",
           "link": 31
-        },
-        {
-          "localized_name": "ode_solver",
-          "name": "ode_solver",
-          "type": "COMBO",
-          "widget": {
-            "name": "ode_solver"
-          },
-          "link": null
         }
       ],
       "outputs": [
         {
-          "localized_name": "sampler",
           "name": "sampler",
           "type": "SAMPLER",
           "links": [
@@ -2006,14 +1310,6 @@
     }
   ],
   "links": [
-    [
-      1,
-      130,
-      0,
-      92,
-      0,
-      "VIDEO"
-    ],
     [
       2,
       125,
@@ -2123,15 +1419,63 @@
       121,
       0,
       130,
-      2,
+      1,
       "AUDIO"
+    ],
+    [
+      25,
+      127,
+      0,
+      141,
+      0,
+      "MODEL"
+    ],
+    [
+      26,
+      141,
+      0,
+      142,
+      0,
+      "MODEL"
+    ],
+    [
+      28,
+      160,
+      0,
+      150,
+      0,
+      "MODEL"
+    ],
+    [
+      29,
+      143,
+      0,
+      160,
+      0,
+      "MODEL"
+    ],
+    [
+      30,
+      159,
+      0,
+      160,
+      1,
+      "C2S_CONFIG"
+    ],
+    [
+      31,
+      159,
+      0,
+      161,
+      0,
+      "C2S_CONFIG"
     ],
     [
       16,
       132,
       0,
       131,
-      2,
+      1,
       "FLOAT"
     ],
     [
@@ -2179,7 +1523,7 @@
       119,
       0,
       136,
-      6,
+      5,
       "VAE"
     ],
     [
@@ -2187,7 +1531,7 @@
       120,
       0,
       136,
-      7,
+      6,
       "VAE"
     ],
     [
@@ -2195,24 +1539,8 @@
       153,
       0,
       136,
-      9,
+      8,
       "IMAGE"
-    ],
-    [
-      25,
-      127,
-      0,
-      141,
-      0,
-      "MODEL"
-    ],
-    [
-      26,
-      141,
-      0,
-      142,
-      0,
-      "MODEL"
     ],
     [
       27,
@@ -2223,48 +1551,25 @@
       "MODEL"
     ],
     [
-      28,
-      160,
-      0,
-      150,
-      0,
-      "MODEL"
-    ],
-    [
-      29,
-      143,
-      0,
-      160,
-      0,
-      "MODEL"
-    ],
-    [
-      30,
-      159,
-      0,
-      160,
       1,
-      "C2S_CONFIG"
-    ],
-    [
-      31,
-      159,
+      130,
       0,
-      161,
+      92,
       0,
-      "C2S_CONFIG"
+      "VIDEO"
     ]
   ],
   "groups": [],
   "config": {},
   "extra": {
     "ds": {
-      "scale": 0.9,
+      "scale": 0.7003841393069458,
       "offset": [
-        416,
-        110
+        -132.53433820533968,
+        -730.7276526832344
       ]
-    }
+    },
+    "frontendVersion": "1.61.21"
   },
   "version": 0.4
 }

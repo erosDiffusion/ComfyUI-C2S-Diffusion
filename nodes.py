@@ -255,12 +255,25 @@ class C2SConfigNode:
                     {
                         "default": "FastH3 OmniRef 8-Step — Quality (4 full-res)",
                         "tooltip": (
-                            "Choose a ready-to-use FastH3 / MiniMax H3 schedule, or pick 'Custom (Manual Sliders)' to control delta/eta/scales manually:\n"
+                            "Choose a ready-to-use FastH3 / MiniMax H3 schedule, or pick 'Custom (Manual Sliders)' "
+                            "(or disable use_preset_hyperparams in Advanced) to tune delta/eta/scales manually:\n"
                             "- Quality (4 full-res): ~1.53x faster at 1080p, cleanest static backgrounds (recommended).\n"
                             "- Balanced (3 full-res): ~1.77x faster at 1080p.\n"
                             "- Fast (2 full-res): ~2.00x faster at 1080p (best for drafts / 16-25 steps).\n"
                             "- Ultra-Clean (0.65x floor): keeps coarse grid >= 700p (~1.46x faster).\n"
-                            "- Custom (Manual Sliders): unlocks the delta, eta, min_spatial_scale, and min_temporal_scale sliders below (keeps fitted H3 spectrum)."
+                            "- Custom (Manual Sliders): uses your manual sliders while keeping the fitted H3 spectrum."
+                        ),
+                    },
+                ),
+                "use_preset_hyperparams": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "advanced": True,
+                        "tooltip": (
+                            "When enabled (and preset is not 'Custom (Manual Sliders)'), uses the preset's calibrated "
+                            "delta, eta, min_spatial_scale, min_temporal_scale, and spatial_align. "
+                            "Disable this to override those sliders while keeping the selected preset's fitted spectrum."
                         ),
                     },
                 ),
@@ -274,7 +287,7 @@ class C2SConfigNode:
                         "round": 0.00001,
                         "advanced": True,
                         "tooltip": (
-                            "[Used only when preset = 'Custom (Manual Sliders)'] "
+                            "[Active when use_preset_hyperparams=False or preset='Custom (Manual Sliders)'] "
                             "Spectral error tolerance (paper Eq. 5-7) controlling how long sampling stays coarse. "
                             "Smaller delta (0.00006-0.00015) = switches to full-res earlier (cleanest static backgrounds); "
                             "larger delta (0.0003+) = stays coarse longer (faster, risk of static ghosting if > 0.0003 at 1080p)."
@@ -291,7 +304,7 @@ class C2SConfigNode:
                         "round": 0.001,
                         "advanced": True,
                         "tooltip": (
-                            "[Used only when preset = 'Custom (Manual Sliders)'] "
+                            "[Active when use_preset_hyperparams=False or preset='Custom (Manual Sliders)'] "
                             "Attention uncertainty threshold (paper Eq. 10-12) controlling late-step sparse windows. "
                             "Smaller eta = wider/denser attention windows (higher quality, slower); "
                             "larger eta = tighter/sparser windows (faster, more aggressive)."
@@ -307,7 +320,7 @@ class C2SConfigNode:
                         "step": 0.025,
                         "advanced": True,
                         "tooltip": (
-                            "[Used only when preset = 'Custom (Manual Sliders)'] "
+                            "[Active when use_preset_hyperparams=False or preset='Custom (Manual Sliders)'] "
                             "Minimum spatial resolution scale at the coarsest step (0.5 = half H and W = 25% tokens). "
                             "Also sets the minimum spatial sparse attention window floor. "
                             "Set to 1.0 to disable spatial coarsening."
@@ -323,7 +336,7 @@ class C2SConfigNode:
                         "step": 0.05,
                         "advanced": True,
                         "tooltip": (
-                            "[Used only when preset = 'Custom (Manual Sliders)'] "
+                            "[Active when use_preset_hyperparams=False or preset='Custom (Manual Sliders)'] "
                             "Minimum temporal resolution scale for video models (1.0 = full temporal frames, no temporal coarsening). "
                             "Keep at 1.0 for MiniMax H3 / FastH3 to preserve audio sync and the 17k+5 frame grid."
                         ),
@@ -507,6 +520,7 @@ class C2SConfigNode:
     def create_config(
         self,
         preset: str,
+        use_preset_hyperparams: bool,
         delta: float,
         eta: float,
         min_spatial_scale: float,
@@ -531,7 +545,7 @@ class C2SConfigNode:
         is_h3 = bool(p.get("is_minimax_h3", False))
 
         is_custom = resolved_preset.startswith("Custom")
-        if not is_custom:
+        if use_preset_hyperparams and not is_custom:
             eff_delta = float(p["delta"])
             eff_eta = float(p["eta"])
             eff_min_sp = float(p["min_spatial_scale"])
@@ -622,16 +636,18 @@ class C2SModelPatcher:
         m = model.clone()
         topts = m.model_options.setdefault("transformer_options", {})
 
-        # Use a non-dict C2SRuntimeState so ComfyUI's copy_nested_dicts preserves the shared reference
+        # Always give the cloned model its own C2SRuntimeState so re-patching never
+        # mutates the upstream model or retains stale per-run caches across clones.
         existing_state = topts.get("c2s_state")
         if isinstance(existing_state, C2SRuntimeState):
-            c2s_state = existing_state
+            c2s_state = C2SRuntimeState(dict(existing_state.items()))
+            c2s_state.reset_for_run()
         elif isinstance(existing_state, dict):
             c2s_state = C2SRuntimeState(existing_state)
-            topts["c2s_state"] = c2s_state
+            c2s_state.reset_for_run()
         else:
             c2s_state = C2SRuntimeState()
-            topts["c2s_state"] = c2s_state
+        topts["c2s_state"] = c2s_state
 
         c2s_state["config"] = c2s_config
 
@@ -650,6 +666,8 @@ class C2SModelPatcher:
         )
 
         prev_wrapper = m.model_options.get("model_function_wrapper", None)
+        if getattr(prev_wrapper, "_is_c2s_unet_wrapper", False):
+            prev_wrapper = getattr(prev_wrapper, "_c2s_prev_wrapper", None)
 
         def c2s_unet_wrapper(apply_model_fn, params):
             c_dict = params.get("c")
@@ -755,6 +773,8 @@ class C2SModelPatcher:
                 return prev_wrapper(apply_model_fn, params)
             return apply_model_fn(params["input"], params["timestep"], **params["c"])
 
+        c2s_unet_wrapper._is_c2s_unet_wrapper = True
+        c2s_unet_wrapper._c2s_prev_wrapper = prev_wrapper
         m.set_model_unet_function_wrapper(c2s_unet_wrapper)
 
         # Capture ComfyUI 0.49+ flat-packed `latent_shapes` from outer_sample

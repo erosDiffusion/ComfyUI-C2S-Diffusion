@@ -464,54 +464,36 @@ def sample_c2s(
         or ("upstream_vsa" if c2s_state.get("has_upstream_vsa") else "dense_native")
     )
 
-    for i in trange(num_steps, disable=disable):
-        if use_cuda_sync:
-            torch.cuda.synchronize()
-        t_step_start = time.perf_counter()
+    try:
+        for i in trange(num_steps, disable=disable):
+            if use_cuda_sync:
+                torch.cuda.synchronize()
+            t_step_start = time.perf_counter()
 
-        sigma_cur = sigmas[i]
-        sigma_next = sigmas[i + 1]
-        t_cur = norm_sigmas[i]
+            sigma_cur = sigmas[i]
+            sigma_next = sigmas[i + 1]
+            t_cur = norm_sigmas[i]
 
-        step_t, step_h, step_w = res_schedule[i]
-        if is_flat_packed:
-            cur_vis_shape = cur_packed_shapes[packed_vis_idx]
-            cur_t = cur_vis_shape[2] if is_video else 1
-            cur_h = cur_vis_shape[-2]
-            cur_w = cur_vis_shape[-1]
-        else:
-            cur_primary = _get_primary_tensor(x_cur)
-            cur_t = cur_primary.shape[2] if is_video else 1
-            cur_h = cur_primary.shape[-2] if (is_video or is_image) else 1
-            cur_w = cur_primary.shape[-1] if (is_video or is_image) else 1
-
-        sigma_model = sigma_cur
-        expanded = False
-        if allow_coarse and (step_t > cur_t or step_h > cur_h or step_w > cur_w):
-            t_before = t_cur
+            step_t, step_h, step_w = res_schedule[i]
             if is_flat_packed:
-                streams = unpack_flat_latent(x_cur, cur_packed_shapes)
-                streams[packed_vis_idx], t_aligned = spectral_noise_expansion(
-                    streams[packed_vis_idx],
-                    target_t=step_t,
-                    target_h=step_h,
-                    target_w=step_w,
-                    t=t_cur,
-                    use_timestep_alignment=config.use_timestep_alignment,
-                )
-                if config.use_timestep_alignment and t_aligned > t_before + 1e-6:
-                    for s_idx in range(len(streams)):
-                        if s_idx != packed_vis_idx:
-                            streams[s_idx] = align_flow_stream_timestep(
-                                streams[s_idx], t_old=t_before, t_new=t_aligned
-                            )
-                x_cur, cur_packed_shapes = pack_flat_latent(streams)
+                cur_vis_shape = cur_packed_shapes[packed_vis_idx]
+                cur_t = cur_vis_shape[2] if is_video else 1
+                cur_h = cur_vis_shape[-2]
+                cur_w = cur_vis_shape[-1]
             else:
-                if nested:
-                    vis_idx_n, _ = find_visual_part(x_cur)
-                    parts = list(x_cur.unbind())
-                    parts[vis_idx_n], t_aligned = spectral_noise_expansion(
-                        parts[vis_idx_n],
+                cur_primary = _get_primary_tensor(x_cur)
+                cur_t = cur_primary.shape[2] if is_video else 1
+                cur_h = cur_primary.shape[-2] if (is_video or is_image) else 1
+                cur_w = cur_primary.shape[-1] if (is_video or is_image) else 1
+
+            sigma_model = sigma_cur
+            expanded = False
+            if allow_coarse and (step_t > cur_t or step_h > cur_h or step_w > cur_w):
+                t_before = t_cur
+                if is_flat_packed:
+                    streams = unpack_flat_latent(x_cur, cur_packed_shapes)
+                    streams[packed_vis_idx], t_aligned = spectral_noise_expansion(
+                        streams[packed_vis_idx],
                         target_t=step_t,
                         target_h=step_h,
                         target_w=step_w,
@@ -519,130 +501,156 @@ def sample_c2s(
                         use_timestep_alignment=config.use_timestep_alignment,
                     )
                     if config.use_timestep_alignment and t_aligned > t_before + 1e-6:
-                        for s_idx in range(len(parts)):
-                            if s_idx != vis_idx_n:
-                                parts[s_idx] = align_flow_stream_timestep(
-                                    parts[s_idx], t_old=t_before, t_new=t_aligned
+                        for s_idx in range(len(streams)):
+                            if s_idx != packed_vis_idx:
+                                streams[s_idx] = align_flow_stream_timestep(
+                                    streams[s_idx], t_old=t_before, t_new=t_aligned
                                 )
-                    x_cur = pack_nested_like(x_cur, parts)
+                    x_cur, cur_packed_shapes = pack_flat_latent(streams)
                 else:
-                    x_cur, t_aligned = spectral_noise_expansion(
-                        x_cur,
-                        target_t=step_t,
-                        target_h=step_h,
-                        target_w=step_w,
-                        t=t_cur,
-                        use_timestep_alignment=config.use_timestep_alignment,
-                    )
-            expanded = True
-            old_denoised = None
-            old_sigma = None
-            if config.use_timestep_alignment:
-                scale_back = max_sigma if max_sigma > 1.05 else 1.0
-                sigma_model = sigma_cur.new_tensor(t_aligned * scale_back)
-                t_cur = t_aligned
+                    if nested:
+                        vis_idx_n, _ = find_visual_part(x_cur)
+                        parts = list(x_cur.unbind())
+                        parts[vis_idx_n], t_aligned = spectral_noise_expansion(
+                            parts[vis_idx_n],
+                            target_t=step_t,
+                            target_h=step_h,
+                            target_w=step_w,
+                            t=t_cur,
+                            use_timestep_alignment=config.use_timestep_alignment,
+                        )
+                        if config.use_timestep_alignment and t_aligned > t_before + 1e-6:
+                            for s_idx in range(len(parts)):
+                                if s_idx != vis_idx_n:
+                                    parts[s_idx] = align_flow_stream_timestep(
+                                        parts[s_idx], t_old=t_before, t_new=t_aligned
+                                    )
+                        x_cur = pack_nested_like(x_cur, parts)
+                    else:
+                        x_cur, t_aligned = spectral_noise_expansion(
+                            x_cur,
+                            target_t=step_t,
+                            target_h=step_h,
+                            target_w=step_w,
+                            t=t_cur,
+                            use_timestep_alignment=config.use_timestep_alignment,
+                        )
+                expanded = True
+                old_denoised = None
+                old_sigma = None
+                if config.use_timestep_alignment:
+                    scale_back = max_sigma if max_sigma > 1.05 else 1.0
+                    sigma_model = sigma_cur.new_tensor(t_aligned * scale_back)
+                    t_cur = t_aligned
 
-        cur_vis_shape = cur_packed_shapes[packed_vis_idx] if is_flat_packed else tuple(_get_primary_tensor(x_cur).shape)
-        c2s_state["sigma"] = t_cur
-        c2s_state["step_idx"] = i
-        c2s_state["latent_shape"] = cur_vis_shape
-        c2s_state["last_backend"] = default_backend_label
-        c2s_state["last_window"] = None
+            cur_vis_shape = cur_packed_shapes[packed_vis_idx] if is_flat_packed else tuple(_get_primary_tensor(x_cur).shape)
+            c2s_state["sigma"] = t_cur
+            c2s_state["step_idx"] = i
+            c2s_state["latent_shape"] = cur_vis_shape
+            c2s_state["last_backend"] = default_backend_label
+            c2s_state["last_window"] = None
 
-        saved_shapes = (
-            _update_packed_latent_shapes(model, extra_args, c2s_state, cur_packed_shapes)
-            if is_flat_packed
-            else []
-        )
-        saved_sigmas = (
-            _update_step_sample_sigmas(extra_args, c2s_state, sigma_model, sigma_next)
-            if (expanded and config.use_timestep_alignment)
-            else []
-        )
-        try:
-            denoised = model(x_cur, sigma_model * s_in, **extra_args)
-        finally:
-            if saved_sigmas:
-                _restore_packed_latent_shapes(saved_sigmas)
-            if saved_shapes:
-                _restore_packed_latent_shapes(saved_shapes)
-
-        if callback is not None:
-            preview = denoised
-            x_preview = x_cur
-            if allow_coarse and cur_vis_shape != full_primary_shape:
-                if is_flat_packed:
-                    preview = _upsample_packed_for_preview(
-                        denoised, cur_packed_shapes, packed_vis_idx, target_t, target_h, target_w
-                    )
-                    x_preview = _upsample_packed_for_preview(
-                        x_cur, cur_packed_shapes, packed_vis_idx, target_t, target_h, target_w
-                    )
-                else:
-                    preview = spectral_upsample_preview(denoised, target_t, target_h, target_w)
-                    x_preview = spectral_upsample_preview(x_cur, target_t, target_h, target_w)
-            callback({
-                "x": x_preview,
-                "i": i,
-                "sigma": sigma_model,
-                "sigma_hat": sigma_model,
-                "denoised": preview,
-            })
-
-        sigma_val = float(sigma_model.item())
-        sigma_next_val = float(sigma_next.item())
-
-        if sigma_val <= 1e-6 or sigma_next_val <= 1e-6:
-            x_cur = denoised
-        elif ode_solver == "res_multistep":
-            x_cur = _res_multistep_step(
-                x_cur, denoised, sigma_val, sigma_next_val, old_denoised, old_sigma
+            saved_shapes = (
+                _update_packed_latent_shapes(model, extra_args, c2s_state, cur_packed_shapes)
+                if is_flat_packed
+                else []
             )
-            old_denoised = denoised
-            old_sigma = sigma_val
-        else:
-            dt = sigma_next - sigma_model
-            d = _apply_binary(x_cur, denoised, lambda tx, td: (tx - td) / sigma_model)
-            if ode_solver == "heun":
-                x_euler = _apply_binary(x_cur, d, lambda tx, td: tx + td * dt)
-                c2s_state["sigma"] = norm_sigmas[i + 1]
-                saved_h = (
-                    _update_packed_latent_shapes(model, extra_args, c2s_state, cur_packed_shapes)
-                    if is_flat_packed
-                    else []
-                )
-                try:
-                    denoised_2 = model(x_euler, sigma_next * s_in, **extra_args)
-                finally:
-                    if saved_h:
-                        _restore_packed_latent_shapes(saved_h)
-                d_2 = _apply_binary(x_euler, denoised_2, lambda tx, td: (tx - td) / sigma_next)
-                x_cur = _apply_binary(
-                    x_cur,
-                    _apply_binary(d, d_2, lambda a, b: 0.5 * (a + b) * dt),
-                    lambda tx, step: tx + step,
-                )
-            else:
-                x_cur = _apply_binary(x_cur, d, lambda tx, td: tx + td * dt)
+            saved_sigmas = (
+                _update_step_sample_sigmas(extra_args, c2s_state, sigma_model, sigma_next)
+                if (expanded and config.use_timestep_alignment)
+                else []
+            )
+            try:
+                denoised = model(x_cur, sigma_model * s_in, **extra_args)
+            finally:
+                if saved_sigmas:
+                    _restore_packed_latent_shapes(saved_sigmas)
+                if saved_shapes:
+                    _restore_packed_latent_shapes(saved_shapes)
 
-        if config.debug_log:
-            if use_cuda_sync:
-                torch.cuda.synchronize()
-            step_ms = (time.perf_counter() - t_step_start) * 1000.0
-            st_t = cur_vis_shape[2] if is_video else 1
-            st_h = cur_vis_shape[-2] if (is_video or is_image) else 1
-            st_w = cur_vis_shape[-1] if (is_video or is_image) else 1
-            step_logs.append({
-                "step": i,
-                "sigma_in": float(sigma_cur.item()),
-                "sigma_model": sigma_val,
-                "shape": f"{st_t}x{st_h}x{st_w}",
-                "tok_ratio": (st_t * st_h * st_w) / full_vox,
-                "expanded": expanded,
-                "step_ms": step_ms,
-                "backend": c2s_state.get("last_backend", default_backend_label),
-                "win": c2s_state.get("last_window", None),
-            })
+            if callback is not None:
+                preview = denoised
+                x_preview = x_cur
+                if allow_coarse and cur_vis_shape != full_primary_shape:
+                    if is_flat_packed:
+                        preview = _upsample_packed_for_preview(
+                            denoised, cur_packed_shapes, packed_vis_idx, target_t, target_h, target_w
+                        )
+                        x_preview = _upsample_packed_for_preview(
+                            x_cur, cur_packed_shapes, packed_vis_idx, target_t, target_h, target_w
+                        )
+                    else:
+                        preview = spectral_upsample_preview(denoised, target_t, target_h, target_w)
+                        x_preview = spectral_upsample_preview(x_cur, target_t, target_h, target_w)
+                callback({
+                    "x": x_preview,
+                    "i": i,
+                    "sigma": sigma_model,
+                    "sigma_hat": sigma_model,
+                    "denoised": preview,
+                })
+                del preview, x_preview
+
+            sigma_val = float(sigma_model.item())
+            sigma_next_val = float(sigma_next.item())
+
+            if sigma_val <= 1e-6 or sigma_next_val <= 1e-6:
+                x_cur = denoised
+            elif ode_solver == "res_multistep":
+                x_cur = _res_multistep_step(
+                    x_cur, denoised, sigma_val, sigma_next_val, old_denoised, old_sigma
+                )
+                old_denoised = denoised
+                old_sigma = sigma_val
+            else:
+                dt = sigma_next - sigma_model
+                d = _apply_binary(x_cur, denoised, lambda tx, td: (tx - td) / sigma_model)
+                if ode_solver == "heun":
+                    x_euler = _apply_binary(x_cur, d, lambda tx, td: tx + td * dt)
+                    c2s_state["sigma"] = norm_sigmas[i + 1]
+                    saved_h = (
+                        _update_packed_latent_shapes(model, extra_args, c2s_state, cur_packed_shapes)
+                        if is_flat_packed
+                        else []
+                    )
+                    try:
+                        denoised_2 = model(x_euler, sigma_next * s_in, **extra_args)
+                    finally:
+                        if saved_h:
+                            _restore_packed_latent_shapes(saved_h)
+                    d_2 = _apply_binary(x_euler, denoised_2, lambda tx, td: (tx - td) / sigma_next)
+                    x_cur = _apply_binary(
+                        x_cur,
+                        _apply_binary(d, d_2, lambda a, b: 0.5 * (a + b) * dt),
+                        lambda tx, step: tx + step,
+                    )
+                else:
+                    x_cur = _apply_binary(x_cur, d, lambda tx, td: tx + td * dt)
+
+            if config.debug_log:
+                if use_cuda_sync:
+                    torch.cuda.synchronize()
+                step_ms = (time.perf_counter() - t_step_start) * 1000.0
+                st_t = cur_vis_shape[2] if is_video else 1
+                st_h = cur_vis_shape[-2] if (is_video or is_image) else 1
+                st_w = cur_vis_shape[-1] if (is_video or is_image) else 1
+                step_logs.append({
+                    "step": i,
+                    "sigma_in": float(sigma_cur.item()),
+                    "sigma_model": sigma_val,
+                    "shape": f"{st_t}x{st_h}x{st_w}",
+                    "tok_ratio": (st_t * st_h * st_w) / full_vox,
+                    "expanded": expanded,
+                    "step_ms": step_ms,
+                    "backend": c2s_state.get("last_backend", default_backend_label),
+                    "win": c2s_state.get("last_window", None),
+                })
+    finally:
+        # Release per-run cached tensors (e.g. coarse H3 RoPE layouts) immediately after sampling
+        # or on user interruption so VRAM/RAM is free before VAE decoding begins.
+        c2s_state.pop("_h3_rope_layout_cache", None)
+        c2s_state.pop("cur_packed_shapes", None)
+        c2s_state.pop("step_sample_sigmas", None)
 
     # Ensure output matches target full latent resolution
     if is_flat_packed and cur_packed_shapes[packed_vis_idx] != full_primary_shape:
