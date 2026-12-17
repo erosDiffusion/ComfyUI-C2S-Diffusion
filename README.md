@@ -26,6 +26,12 @@ Poster (last frame):
 
 ![C2S FastH3 OmniRef final frame](assets/poster.jpg)
 
+### Generation Time (RTX 5090 — 1920×1088, 124 frames, 8 steps)
+
+With **C2S (`Balanced`, 3 full-res steps)**: **54.05 s** sampling (**66.82 s** total including Video + Audio VAE decode) vs **104 s** without C2S:
+
+![C2S Eval Report — 54.05s sampling / 66.82s total vs 104s without C2S](assets/benchmark_eval_report.jpg)
+
 ## Installation
 
 Place this folder into `ComfyUI/custom_nodes/` — by git clone:
