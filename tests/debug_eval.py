@@ -694,6 +694,84 @@ def main():
         assert len(vae_off.encoded_frames) == 0 and off_info["frames"] == 73 and off_info["fast_sol_path"], f"B17 OFF FAILED: {off_info}"
     print(f"[PASS] B17 (C2SH3DeRopeSave fast_pixel_burst shot-cut-safe + t%5 phase-safe burst encode + non-derope pass-through: {fpb_rep})")
 
+    # 9h. Regression check B18: ge_gamma_end taper + C2SFastH3Pipeline (All-in-One) across all 11 profiles
+    from ComfyUI_C2S_Diffusion.nodes import C2SFastH3Pipeline, PIPELINE_PROFILES
+    from ComfyUI_C2S_Diffusion.c2s.schedule import C2SConfig
+    m_ge1, m_ge2 = DummyH3(), DummyH3()
+    o_ge_const = sample_c2s(
+        m_ge1, MockNestedTensor([vid.clone(), aud.clone()]), sigs_12,
+        extra_args={"denoise_mask": None, "seed": 555}, disable=True,
+        c2s_config=cfg_omni, ode_solver="gradient_estimation", ge_gamma=2.0, ge_gamma_end=-1.0,
+    )
+    o_ge_taper = sample_c2s(
+        m_ge2, MockNestedTensor([vid.clone(), aud.clone()]), sigs_12,
+        extra_args={"denoise_mask": None, "seed": 555}, disable=True,
+        c2s_config=cfg_omni, ode_solver="gradient_estimation", ge_gamma=2.0, ge_gamma_end=1.0,
+    )
+    assert torch.isfinite(o_ge_taper.unbind()[0]).all() and not torch.equal(o_ge_const.unbind()[0], o_ge_taper.unbind()[0])
+    pipe_node = C2SFastH3Pipeline()
+    for prof_name, prof_spec in PIPELINE_PROFILES.items():
+        pm, psigs, psamp, pcfg = pipe_node.build_pipeline(
+            model=p_dr, profile=prof_name, steps_override=0, debug_log=False
+        )
+        expected_st = int(prof_spec.get("steps", 8))
+        assert len(psigs) == expected_st + 1, f"B18 FAILED: {prof_name} sigmas len {len(psigs)} != {expected_st + 1}"
+        assert psamp is not None and isinstance(pcfg, C2SConfig)
+        if prof_spec:
+            assert pcfg.enable_coarse == bool(prof_spec["enable_coarse"]), f"B18 FAILED: {prof_name} coarse mismatch"
+    # Test steps_override and actual end-to-end sample call with C2SFastH3Pipeline outputs!
+    pm_ov, psigs_ov, psamp_ov, _ = pipe_node.build_pipeline(
+        model=p_dr,
+        profile="Cinema Action — High Motion & Clean Static (10 steps)",
+        steps_override=4,
+        debug_log=False,
+    )
+    assert len(psigs_ov) == 5, f"B18 FAILED: steps_override=4 gave {len(psigs_ov)} sigmas"
+    g_pipe = comfy.samplers.CFGGuider(pm_ov)
+    g_pipe.set_conds(cond_dr, cond_dr)
+    g_pipe.set_cfg(1.0)
+    z_pipe = comfy.nested_tensor.NestedTensor([torch.zeros(1, 24, 7, 8, 8), torch.zeros(1, 32, 2, 37)])
+    noise_pipe = comfy.sample.prepare_noise(z_pipe, 123, None)
+    out_pipe = g_pipe.sample(noise_pipe, z_pipe, psamp_ov, psigs_ov, disable_pbar=True, seed=123)
+    assert torch.isfinite(out_pipe.unbind()[0]).all(), "B18 FAILED: non-finite output from C2SFastH3Pipeline"
+    print(f"[PASS] B18 (ge_gamma_end taper + C2SFastH3Pipeline all {len(PIPELINE_PROFILES)} profiles + sparse/C2S/PDD-32/sampler end-to-end)")
+
+    # 9i. Regression check B19: C2SStressPromptSuite (10 shipped preset prompts + custom folder .txt/.json + profile_override auto-wire)
+    from ComfyUI_C2S_Diffusion.nodes import C2SStressPromptSuite
+    from ComfyUI_C2S_Diffusion.c2s.stress_prompts import DEFAULT_PROMPTS_DIR, list_prompt_files
+    suite_node = C2SStressPromptSuite()
+    shipped_files = list_prompt_files(DEFAULT_PROMPTS_DIR)
+    assert len(shipped_files) == 10, f"B19 FAILED: expected 10 shipped stress prompts, got {len(shipped_files)}"
+    matched_profiles = set()
+    for idx in range(len(shipped_files)):
+        pr_txt, rec_prof, pref, sd, dur, inf = suite_node.load_prompt("Cycle by prompt_index", "", idx, -1)
+        assert len(pr_txt) > 300 and "Audio:" in pr_txt, f"B19 FAILED: prompt {idx} missing rich audio/video content"
+        assert rec_prof in PIPELINE_PROFILES and rec_prof != "Custom (Advanced Overrides)", f"B19 FAILED: bad profile {rec_prof}"
+        assert pref.startswith("stress_") and sd > 0 and dur >= 10.0
+        matched_profiles.add(rec_prof)
+    non_custom_profiles = {k for k in PIPELINE_PROFILES if k != "Custom (Advanced Overrides)"}
+    assert matched_profiles == non_custom_profiles, f"B19 FAILED: uncovered profiles {non_custom_profiles - matched_profiles}"
+    # Verify wiring recommended_profile -> C2SFastH3Pipeline.profile_override overrides the dropdown cleanly
+    _, rec_portrait, _, _, _, _ = suite_node.load_prompt("06_portrait_talking_head_jazz_studio.txt")
+    _, psigs_po, _, pcfg_po = pipe_node.build_pipeline(
+        model=p_dr, profile="Speed — 4-Step Express (4 steps, Draft / Preview)",
+        profile_override=rec_portrait, debug_log=False,
+    )
+    assert len(psigs_po) == 9 and abs(pcfg_po.min_spatial_scale - 0.65) < 1e-6, "B19 FAILED: profile_override did not apply"
+    # Verify custom_folder dynamic loading (.txt plain + .json multi-prompt)
+    with _tf.TemporaryDirectory() as cdir:
+        with open(os.path.join(cdir, "a_plain.txt"), "w") as f:
+            f.write("A quick plain user test prompt with wind and rain sounds.")
+        with open(os.path.join(cdir, "b_list.json"), "w") as f:
+            _json.dump([
+                {"name": "fire_test", "prompt": "Volcanic lava river erupting with deep rumble.", "profile": "Organic Texture — Rain / Water / Film Grain (8 steps)", "seed": 999, "duration_sec": 12.0}
+            ], f)
+        p0, prof0, _, sd0, dur0, _ = suite_node.load_prompt("Cycle by prompt_index", cdir, 0, -1)
+        p1, prof1, _, sd1, dur1, _ = suite_node.load_prompt("Cycle by prompt_index", cdir, 1, -1)
+        assert "plain user test" in p0 and prof0 in PIPELINE_PROFILES
+        assert "Volcanic lava" in p1 and "Organic Texture" in prof1 and sd1 == 999 and abs(dur1 - 12.0) < 1e-6
+    print(f"[PASS] B19 (C2SStressPromptSuite all 10 preset prompts + custom folder .txt/.json + profile_override auto-wire)")
+
     # 10. Print FastH3 8-step schedules
     print("\n--- FastH3 OmniRef 8-Step Schedule (768x1344, Shift=12.0) ---")
     print(preview_node.preview(cfg_omni, 1344, 768, 37, 8, 12.0, 16, 2)[0])

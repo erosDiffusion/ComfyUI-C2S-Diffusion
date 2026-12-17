@@ -1,0 +1,6 @@
+# profile: MiniMax H3 Base — Undistilled Smooth Flow (25 steps)
+# seed: 700282278318269
+# duration_sec: 10.0
+# stress_axes: Heavy VFX & fluid physics (lightning storm, crashing ocean waves, glowing arcane runes, embers), sweeping drone orbit + tilt up, orchestral score
+
+Epic big-budget fantasy cinema sequence on a storm-lashed obsidian sea bridge at night, 24fps. Shot 1 (0-5s): Sweeping aerial drone orbit around two weathered mages in billowing soaked cloaks standing back-to-back on an ancient stone bridge as towering slate-blue ocean waves smash violently into the cliff below, throwing white sea spray skyward while jagged purple-white lightning forks across churning storm clouds. Shot 2 (5-10s): Dramatic sweeping low-angle tilt upward as one mage raises an iron staff, unleashing a swirling vortex of luminous cyan arcane runes and trailing fiery orange sparks that spiral upward into the storm, casting complex dual cyan-and-amber reflections across wet carved stone and their determined faces. Audio: thundering ocean surf crashing against rock, earth-shaking lightning crack and rolling thunder, shimmering harmonic arcane energy hum with crackling plasma sparks, sweeping cinematic orchestral brass, strings, and dramatic choir swell.

@@ -1,0 +1,6 @@
+# profile: Balanced — Fast & Clean (8 steps, 1-2MP)
+# seed: 700282278318261
+# duration_sec: 10.0
+# stress_axes: Multi-person crowd, rain + wet reflections, handheld tracking + whip-pan + two-shot cut, layered crowd/rain/synth audio
+
+Cinematic 35mm anamorphic night sequence in a bustling rain-soaked Shinjuku back-alley market, 24fps. Shot 1 (0-4s): Handheld tracking shot weaves through a crowded wet cobblestone lane as a young man in a mustard rain parka and a woman in a glossy dark trench coat hurry side by side past steaming yakitori stalls, dodging three pedestrians carrying clear vinyl umbrellas that catch magenta and cyan neon reflections. Shot 2 (4-7s): Quick whip-pan cut to a low side-tracking angle as a silver delivery scooter splashes through a glowing puddle between them, spraying crisp water droplets across the lens bokeh while red paper lanterns sway in the gusty rain. Shot 3 (7-10s): Smooth cut to a steady medium two-shot under a corrugated awning as both pause, catching their breath, rainwater beading clearly on their faces and woven jacket fabrics while blurred crowds pass behind them. Audio: steady rain pattering on vinyl umbrellas and tin awnings, sizzling grill smoke, lively Japanese market chatter, splashing boots, scooter engine hum fading into a tense pulsing analog synth-bass score.

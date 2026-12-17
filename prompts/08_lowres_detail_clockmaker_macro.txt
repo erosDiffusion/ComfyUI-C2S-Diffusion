@@ -1,0 +1,6 @@
+# profile: Low-Res Detail — 0.5-1MP Fine Polish (16 steps)
+# seed: 700282278318268
+# duration_sec: 10.0
+# stress_axes: High-frequency micro-detail (watch gears, optical refraction, dust motes, aged hands), slow macro dolly + portrait cut, delicate foley + cello
+
+Exquisite macro cinema study inside a quiet Swiss watchmaker workshop lit by a single warm brass desk lamp, 24fps. Shot 1 (0-5s): Ultra-smooth slow macro dolly glides across an open mechanical tourbillon pocket watch resting on green leather, revealing dozens of tiny interlocking gold and steel gears ticking with razor-sharp teeth as fine steel tweezers gently lower a ruby jewel bearing into place, microscopic dust motes drifting through the warm tungsten beam. Shot 2 (5-8s): Cut to a tight side profile of the elderly master horologist peering intensely through a black brass eye loupe, fine wrinkles, silver eyebrows, and glass reflection sharply resolved. Shot 3 (8-10s): Cut back to a close overhead shot as the balance wheel springs to life, oscillating cleanly in crisp rhythmic motion. Audio: hyper-detailed crisp mechanical watch ticking, delicate metallic click of steel tweezers, soft deliberate exhale, subtle wooden chair creak, accompanied by a tender solo cello melody.

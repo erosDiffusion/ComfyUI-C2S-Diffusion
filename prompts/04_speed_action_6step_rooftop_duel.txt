@@ -1,0 +1,6 @@
+# profile: Speed Action — 6-Step Punchy Motion (6 steps)
+# seed: 700282278318264
+# duration_sec: 10.0
+# stress_axes: Two-person martial arts fast limb crossing, steel sword clash sparks, 3-cut montage, orbiting Steadicam, steel clangs + shakuhachi/shamisen
+
+Cinematic wuxia action sequence on a mist-shrouded ancient slate rooftop at twilight, 24fps. Shot 1 (0-3.5s): Wide orbiting Steadicam circles two martial artists facing off across wet blue-gray roof tiles—one in flowing ivory silk robes, the other in dark indigo armored leather—swirling mist curling around their boots as distant lightning illuminates storm clouds. Shot 2 (3.5-7s): Rapid high-speed cut to a tight tracking medium shot as they collide in a blur of precise sword parries, blades striking a bright shower of white-gold sparks across the frame while their sleeves whip violently through the rain. Shot 3 (7-10s): Dramatic cut to a low upward angle as the ivory-robed fighter executes a crisp spinning vault kick, sending a fan of water droplets spinning in mid-air before both freeze in balanced stances. Audio: sharp ringing steel-on-steel sword clangs, snapping silk cloth whooshes, wet boots sliding on slate, rolling distant thunder, intense shakuhachi flute over fast rhythmic shamisen and taiko beats.

@@ -1,0 +1,6 @@
+# profile: Reference Full-Res — Clean Baseline (8 steps, No Coarse)
+# seed: 700282278318270
+# duration_sec: 10.0
+# stress_axes: All-axes ground-truth benchmark: 3 people, flaming wok VFX, liquid coffee pour + glass refraction, static rain-window couple, rich foley + vinyl jazz
+
+Master-reference 35mm cinema scene inside a cozy late-night Tokyo-retro chrome diner during steady rain, 24fps. Shot 1 (0-3.5s): Dynamic medium tracking shot behind the open steel counter as a chef in a crisp white apron tosses a seasoned wok, sending a sudden bright bloom of golden-orange fire and curling aromatic steam upward under warm pendant lamps. Shot 2 (3.5-6.5s): Crisp cut to a close-up of a smiling waitress in a striped shirt pouring steaming dark coffee from a glass carafe into a white ceramic mug on a glossy red counter, clean liquid stream refraction and rising wisps of vapor. Shot 3 (6.5-10s): Smooth slow push-in toward a quiet couple seated in a red leather booth beside a large rain-streaked glass window, warm interior lamp glow on smooth skin gradients contrasting with steady teal-and-pink neon reflections outside (zero flicker or banding). Audio: roaring wok flame and lively sizzle, gentle ceramic cup clink and liquid coffee pour, soft friendly diner murmur, steady rain tapping on window glass, and warm crackling lo-fi vinyl saxophone jazz.

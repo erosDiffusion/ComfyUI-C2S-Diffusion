@@ -35,6 +35,7 @@ from .c2s.state import C2SRuntimeState
 from .c2s.sampler import sample_c2s
 from .c2s.fast_vae import fast_decode_and_stream_save
 from .c2s.derope import derope_and_stream_save
+from .c2s.stress_prompts import DEFAULT_PROMPTS_DIR, list_prompt_files, resolve_stress_prompt
 
 try:
     import comfy.samplers
@@ -925,8 +926,24 @@ class C2SSamplerNode:
                         "step": 0.1,
                         "advanced": True,
                         "tooltip": (
-                            "[gradient_estimation only] Gradient extrapolation factor gamma. "
-                            "2.0 = standard ComfyUI default; 1.0 = falls back to plain Euler."
+                            "[gradient_estimation only] Gradient extrapolation factor gamma at early/mid steps. "
+                            "1.8-2.0 = crisp committed fast motion; 1.0 = plain Euler."
+                        ),
+                    },
+                ),
+                "ge_gamma_end": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 3.0,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": (
+                            "[gradient_estimation only] Optional end-of-trajectory gamma (linearly tapered from ge_gamma "
+                            "down to this value by the penultimate step). Leave at -1.0 for constant ge_gamma; "
+                            "set to 1.0 (= pure Euler on final detail steps) to keep crisp fast motion without amplifying "
+                            "128x128 VSA block seams on static close-ups."
                         ),
                     },
                 ),
@@ -947,6 +964,7 @@ class C2SSamplerNode:
         er_sde_noise_end: float = -1.0,
         er_sde_max_stage: int = 2,
         ge_gamma: float = 2.0,
+        ge_gamma_end: float = -1.0,
     ):
         sampler_fn = partial(
             sample_c2s,
@@ -956,6 +974,7 @@ class C2SSamplerNode:
             er_sde_noise_end=er_sde_noise_end,
             er_sde_max_stage=er_sde_max_stage,
             ge_gamma=ge_gamma,
+            ge_gamma_end=ge_gamma_end,
         )
         if HAS_COMFY:
             sampler = comfy.samplers.KSAMPLER(sampler_fn)
@@ -1806,7 +1825,703 @@ class C2SH3DeRopeSave:
         }
 
 
+PIPELINE_PROFILES: Dict[str, Dict[str, Any]] = {
+    "Balanced — Fast & Clean (8 steps, 1-2MP)": {
+        "sparse_method": "vsa",
+        "vsa_keep_percent": 18.0,
+        "enable_coarse": True,
+        "min_spatial_scale": 0.65,
+        "delta": 0.00010,
+        "eta": 0.25,
+        "schedule_mode": "pdd32_detail_tail",
+        "steps": 8,
+        "ode_solver": "gradient_estimation",
+        "ge_gamma": 1.8,
+        "ge_gamma_end": 1.0,
+        "er_sde_noise": 0.8,
+        "er_sde_noise_end": 0.0,
+        "er_sde_max_stage": 2,
+    },
+    "Cinema Action — High Motion & Clean Static (10 steps)": {
+        "sparse_method": "vsa",
+        "vsa_keep_percent": 20.0,
+        "enable_coarse": True,
+        "min_spatial_scale": 0.65,
+        "delta": 0.00010,
+        "eta": 0.25,
+        "schedule_mode": "pdd32_extra_coarse",
+        "steps": 10,
+        "ode_solver": "gradient_estimation",
+        "ge_gamma": 2.0,
+        "ge_gamma_end": 1.0,
+        "er_sde_noise": 0.8,
+        "er_sde_noise_end": 0.0,
+        "er_sde_max_stage": 2,
+    },
+    "Speed — 4-Step Express (4 steps, Draft / Preview)": {
+        "sparse_method": "vsa",
+        "vsa_keep_percent": 15.0,
+        "enable_coarse": True,
+        "min_spatial_scale": 0.50,
+        "delta": 0.00006,
+        "eta": 0.25,
+        "schedule_mode": "pdd32_detail_tail",
+        "steps": 4,
+        "ode_solver": "euler",
+        "ge_gamma": 1.5,
+        "ge_gamma_end": 1.0,
+        "er_sde_noise": 0.7,
+        "er_sde_noise_end": 0.0,
+        "er_sde_max_stage": 2,
+    },
+    "Speed Action — 6-Step Punchy Motion (6 steps)": {
+        "sparse_method": "vsa",
+        "vsa_keep_percent": 16.0,
+        "enable_coarse": True,
+        "min_spatial_scale": 0.55,
+        "delta": 0.00008,
+        "eta": 0.25,
+        "schedule_mode": "pdd32_detail_tail",
+        "steps": 6,
+        "ode_solver": "gradient_estimation",
+        "ge_gamma": 1.6,
+        "ge_gamma_end": 1.0,
+        "er_sde_noise": 0.75,
+        "er_sde_noise_end": 0.0,
+        "er_sde_max_stage": 2,
+    },
+    "Organic Texture — Rain / Water / Film Grain (8 steps)": {
+        "sparse_method": "vsa",
+        "vsa_keep_percent": 18.0,
+        "enable_coarse": True,
+        "min_spatial_scale": 0.65,
+        "delta": 0.00010,
+        "eta": 0.25,
+        "schedule_mode": "pdd32_detail_tail",
+        "steps": 8,
+        "ode_solver": "er_sde",
+        "ge_gamma": 1.6,
+        "ge_gamma_end": 1.0,
+        "er_sde_noise": 0.80,
+        "er_sde_noise_end": 0.0,
+        "er_sde_max_stage": 2,
+    },
+    "Portrait / Talking Head — Static & Seam-Free (8 steps)": {
+        "sparse_method": "spark-attn",
+        "vsa_keep_percent": 20.0,
+        "enable_coarse": True,
+        "min_spatial_scale": 0.65,
+        "delta": 0.00010,
+        "eta": 0.25,
+        "schedule_mode": "pdd32_detail_tail",
+        "steps": 8,
+        "ode_solver": "euler",
+        "ge_gamma": 1.3,
+        "ge_gamma_end": 1.0,
+        "er_sde_noise": 0.6,
+        "er_sde_noise_end": 0.0,
+        "er_sde_max_stage": 2,
+    },
+    "Long Video — 15-30s Memory & Seam Guard (8 steps)": {
+        "sparse_method": "vsa",
+        "vsa_keep_percent": 18.0,
+        "enable_coarse": True,
+        "min_spatial_scale": 0.50,
+        "delta": 0.00008,
+        "eta": 0.25,
+        "schedule_mode": "pdd32_detail_tail",
+        "steps": 8,
+        "ode_solver": "gradient_estimation",
+        "ge_gamma": 1.6,
+        "ge_gamma_end": 1.0,
+        "er_sde_noise": 0.75,
+        "er_sde_noise_end": 0.0,
+        "er_sde_max_stage": 2,
+    },
+    "Low-Res Detail — 0.5-1MP Fine Polish (16 steps)": {
+        "sparse_method": "vsa",
+        "vsa_keep_percent": 20.0,
+        "enable_coarse": True,
+        "min_spatial_scale": 0.65,
+        "delta": 0.00010,
+        "eta": 0.25,
+        "schedule_mode": "pdd32_detail_tail",
+        "steps": 16,
+        "ode_solver": "gradient_estimation",
+        "ge_gamma": 1.5,
+        "ge_gamma_end": 1.0,
+        "er_sde_noise": 0.75,
+        "er_sde_noise_end": 0.0,
+        "er_sde_max_stage": 2,
+    },
+    "MiniMax H3 Base — Undistilled Smooth Flow (25 steps)": {
+        "sparse_method": "spark-attn",
+        "vsa_keep_percent": 20.0,
+        "enable_coarse": True,
+        "min_spatial_scale": 0.50,
+        "delta": 0.00010,
+        "eta": 0.25,
+        "schedule_mode": "dense_flow_beta",
+        "steps": 25,
+        "ode_solver": "dpmpp_2m",
+        "ge_gamma": 1.5,
+        "ge_gamma_end": 1.0,
+        "er_sde_noise": 0.85,
+        "er_sde_noise_end": 0.0,
+        "er_sde_max_stage": 3,
+    },
+    "Reference Full-Res — Clean Baseline (8 steps, No Coarse)": {
+        "sparse_method": "vsa",
+        "vsa_keep_percent": 20.0,
+        "enable_coarse": False,
+        "min_spatial_scale": 1.0,
+        "delta": 0.00006,
+        "eta": 0.25,
+        "schedule_mode": "pdd32_detail_tail",
+        "steps": 8,
+        "ode_solver": "gradient_estimation",
+        "ge_gamma": 1.8,
+        "ge_gamma_end": 1.0,
+        "er_sde_noise": 0.8,
+        "er_sde_noise_end": 0.0,
+        "er_sde_max_stage": 2,
+    },
+    "Custom (Advanced Overrides)": {},
+}
+
+
+class C2SFastH3Pipeline:
+    DESCRIPTION = (
+        "All-in-One C2S + Sparse Attention + PDD-32 Scheduler + Progressive Sampler node for MiniMax H3 / FastH3. "
+        "Replaces 5 separate nodes (BlockSparseAttention, C2SConfigNode, C2SModelPatcher, C2SPDD32SchedulerNode, "
+        "C2SSamplerNode) with ONE goal-oriented profile dropdown. Each profile coordinates VSA/Spark-Attn keep_percent "
+        "(18-20% to eliminate 128x128 static block seams), C2S coarse floor (0.5x-0.65x), exact PDD-32 sigma knots, "
+        "and tapered gradient_estimation (ge_gamma -> 1.0) or variance-preserving er_sde. Wire MODEL in -> get patched "
+        "MODEL, SIGMAS, and SAMPLER out straight into BasicGuider + SamplerCustomAdvanced."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        profile_names = list(PIPELINE_PROFILES.keys())
+        return {
+            "required": {
+                "model": (
+                    "MODEL",
+                    {
+                        "tooltip": "MiniMax H3 / FastH3 MODEL (e.g. directly after MiniMaxH3SigmaShift or ModelAttentionBackend).",
+                    },
+                ),
+                "profile": (
+                    profile_names,
+                    {
+                        "default": "Balanced — Fast & Clean (8 steps, 1-2MP)",
+                        "tooltip": (
+                            "Goal-oriented preset that coordinates VSA/Spark-Attn keep%, C2S coarse floor, PDD-32 sigma knots, "
+                            "and solver/taper together:\n"
+                            "- Balanced (8st): everyday 1-2MP sweet spot (~140s @ 10s 2MP), tapered GE + 18% VSA.\n"
+                            "- Cinema Action (10st): 6 coarse/mid motion steps + 4 full-res + GE 2.0->1.0 + 20% VSA (~155s).\n"
+                            "- Speed 4-Step Express: fastest ~68s draft/preview (0.5x coarse + Euler + 15% VSA).\n"
+                            "- Speed Action (6st): punchy motion at ~100s.\n"
+                            "- Organic Texture (8st): tapered variance-preserving ER-SDE for rain/water/film grain.\n"
+                            "- Portrait / Talking Head (8st): Euler + Spark-Attn summary keys (zero 128x128 skin seams).\n"
+                            "- Long Video (15-30s): balanced 0.5x coarse + 18% VSA guard.\n"
+                            "- Low-Res Detail (16st): fine polish for 0.5-1MP runs.\n"
+                            "- MiniMax H3 Base (25st): undistilled flow + dpmpp_2m + Spark-Attn.\n"
+                            "- Reference Full-Res (8st): no coarse + 20% VSA + tapered GE ground-truth baseline.\n"
+                            "- Custom: honors all Advanced knobs."
+                        ),
+                    },
+                ),
+                "steps_override": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 40,
+                        "step": 1,
+                        "tooltip": "0 = use the selected profile's optimal step count; set 4..40 to override steps directly while keeping the profile's sparse/C2S/solver calibration.",
+                    },
+                ),
+            },
+            "optional": {
+                "profile_override": (
+                    "STRING",
+                    {
+                        "forceInput": True,
+                        "tooltip": "Optional STRING profile name (e.g. wired from 'C2S Stress Test Prompt Suite' recommended_profile) to auto-select the matching profile dynamically.",
+                    },
+                ),
+                "use_profile_settings": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "advanced": True,
+                        "tooltip": "When enabled (and profile is not Custom), uses the profile's calibrated sparse attention, C2S, schedule, and solver settings. Turn off to override individual knobs below.",
+                    },
+                ),
+                "sparse_method": (
+                    ["vsa", "spark-attn", "sol-attn", "keep_upstream", "off"],
+                    {
+                        "default": "vsa",
+                        "advanced": True,
+                        "tooltip": (
+                            "Block-sparse attention method applied to MODEL:\n"
+                            "- 'vsa': FastH3-VSA 3D tiled attention (auto-falls back to spark-attn on non-VSA checkpoints).\n"
+                            "- 'spark-attn': training-free summary-key attention (best for zero 128x128 seams on static portraits).\n"
+                            "- 'sol-attn': adaptive threshold sparse attention.\n"
+                            "- 'keep_upstream': keep an upstream BlockSparseAttention node untouched.\n"
+                            "- 'off': do not apply block-sparse attention (dense / C2S sparse only)."
+                        ),
+                    },
+                ),
+                "vsa_keep_percent": (
+                    "FLOAT",
+                    {
+                        "default": 18.0,
+                        "min": 5.0,
+                        "max": 60.0,
+                        "step": 1.0,
+                        "advanced": True,
+                        "tooltip": "Percentage of key blocks kept exact by VSA/Spark-Attn. 10% is fast for 5s 720p; 18-20% eliminates 128x128 block seams on 10s 2MP static shots.",
+                    },
+                ),
+                "sparse_start_percent": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": "Sampling fraction where sparse attention starts (0.0 = from step 0).",
+                    },
+                ),
+                "sparse_end_percent": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": "Sampling fraction where sparse attention ends (1.0 = all steps; set ~0.85 on short <=5s clips to run the final step dense).",
+                    },
+                ),
+                "enable_coarse": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "advanced": True,
+                        "tooltip": "Enable C2S progressive spatial resolution (off = full-res baseline every step).",
+                    },
+                ),
+                "min_spatial_scale": (
+                    "FLOAT",
+                    {
+                        "default": 0.65,
+                        "min": 0.35,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": "Coarse spatial floor. 0.65 (~736p on 1080p) preserves thin rails/foreground 3D physics; 0.50 (~540p) is fastest.",
+                    },
+                ),
+                "delta": (
+                    "FLOAT",
+                    {
+                        "default": 0.00010,
+                        "min": 1e-6,
+                        "max": 0.05,
+                        "step": 1e-5,
+                        "advanced": True,
+                        "tooltip": "C2S spectral activation threshold delta (smaller = earlier expansion to full resolution).",
+                    },
+                ),
+                "eta": (
+                    "FLOAT",
+                    {
+                        "default": 0.25,
+                        "min": 0.05,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": "C2S sparse window threshold eta (used only when C2S native sparse attention runs).",
+                    },
+                ),
+                "schedule_mode": (
+                    PDD32_SCHEDULE_MODES,
+                    {
+                        "default": "pdd32_detail_tail",
+                        "advanced": True,
+                        "tooltip": "Exact PDD-32 knot distribution: 'pdd32_detail_tail' (cleanest final step), 'pdd32_extra_coarse' (more cheap motion steps), 'pdd32_uniform' (stock simple), 'dense_flow_beta' (undistilled H3 Base).",
+                    },
+                ),
+                "denoise": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": 0.05,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": "Denoise fraction (1.0 for T2V/OmniRef; 0.4-0.7 for V2V refinement).",
+                    },
+                ),
+                "ode_solver": (
+                    ["gradient_estimation", "euler", "er_sde", "dpmpp_2m", "res_multistep"],
+                    {
+                        "default": "gradient_estimation",
+                        "advanced": True,
+                        "tooltip": "1-NFE solver: 'gradient_estimation' (best crisp fast motion when tapered to 1.0), 'euler' (cleanest/safest), 'er_sde' (organic rain/texture), 'dpmpp_2m'/'res_multistep' (12-25 steps).",
+                    },
+                ),
+                "ge_gamma": (
+                    "FLOAT",
+                    {
+                        "default": 1.8,
+                        "min": 1.0,
+                        "max": 3.0,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": "[gradient_estimation] Early/mid-step velocity extrapolation (1.8-2.0 for dynamic motion).",
+                    },
+                ),
+                "ge_gamma_end": (
+                    "FLOAT",
+                    {
+                        "default": 1.0,
+                        "min": -1.0,
+                        "max": 3.0,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": "[gradient_estimation] Penultimate-step gamma (1.0 = tapers cleanly to pure Euler so late steps never amplify 128x128 VSA seams; -1.0 = constant ge_gamma).",
+                    },
+                ),
+                "er_sde_noise": (
+                    "FLOAT",
+                    {
+                        "default": 0.8,
+                        "min": 0.0,
+                        "max": 1.5,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": "[er_sde] Initial variance-preserving SDE churn (0.75-0.85 recommended).",
+                    },
+                ),
+                "er_sde_noise_end": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": -1.0,
+                        "max": 1.5,
+                        "step": 0.05,
+                        "advanced": True,
+                        "tooltip": "[er_sde] Penultimate-step churn (0.0 = tapers cleanly to exact deterministic ODE, zero speckles).",
+                    },
+                ),
+                "er_sde_max_stage": (
+                    "INT",
+                    {
+                        "default": 2,
+                        "min": 1,
+                        "max": 3,
+                        "step": 1,
+                        "advanced": True,
+                        "tooltip": "[er_sde] Multistep order (2 for 6-12 step FastH3; 3 for 20-30 step H3 Base).",
+                    },
+                ),
+                "debug_log": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "advanced": True,
+                        "tooltip": "Print active profile settings and the C2S EVAL REPORT after sampling.",
+                    },
+                ),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL", "SIGMAS", "SAMPLER", "C2S_CONFIG")
+    RETURN_NAMES = ("model", "sigmas", "sampler", "c2s_config")
+    OUTPUT_TOOLTIPS = (
+        "MODEL patched with the profile's sparse attention (VSA/Spark-Attn) + C2S progressive resolution -> wire into BasicGuider.",
+        "Exact PDD-32 / Flow SIGMAS matching the profile & step count -> wire into SamplerCustomAdvanced.",
+        "Configured C2S SAMPLER (with tapered gradient_estimation / er_sde / euler) -> wire into SamplerCustomAdvanced.",
+        "Active C2S_CONFIG (optional: wire into C2S Schedule Preview).",
+    )
+    FUNCTION = "build_pipeline"
+    CATEGORY = "sampling/C2S Diffusion"
+
+    def build_pipeline(
+        self,
+        model: Any,
+        profile: str,
+        steps_override: int = 0,
+        profile_override: Optional[str] = None,
+        use_profile_settings: bool = True,
+        sparse_method: str = "vsa",
+        vsa_keep_percent: float = 18.0,
+        sparse_start_percent: float = 0.0,
+        sparse_end_percent: float = 1.0,
+        enable_coarse: bool = True,
+        min_spatial_scale: float = 0.65,
+        delta: float = 0.00010,
+        eta: float = 0.25,
+        schedule_mode: str = "pdd32_detail_tail",
+        denoise: float = 1.0,
+        ode_solver: str = "gradient_estimation",
+        ge_gamma: float = 1.8,
+        ge_gamma_end: float = 1.0,
+        er_sde_noise: float = 0.8,
+        er_sde_noise_end: float = 0.0,
+        er_sde_max_stage: int = 2,
+        debug_log: bool = True,
+    ):
+        active_profile = profile
+        if isinstance(profile_override, str) and profile_override.strip():
+            cand = profile_override.strip()
+            if cand in PIPELINE_PROFILES:
+                active_profile = cand
+            else:
+                low = cand.lower()
+                matched = next((p for p in PIPELINE_PROFILES if low in p.lower()), None)
+                if matched is not None:
+                    active_profile = matched
+        prof = PIPELINE_PROFILES.get(active_profile, {})
+        use_prof = bool(use_profile_settings and prof)
+
+        eff_sparse = str(prof["sparse_method"]) if use_prof else str(sparse_method)
+        eff_keep = float(prof["vsa_keep_percent"]) if use_prof else float(vsa_keep_percent)
+        eff_coarse = bool(prof["enable_coarse"]) if use_prof else bool(enable_coarse)
+        eff_min_sp = float(prof["min_spatial_scale"]) if use_prof else float(min_spatial_scale)
+        eff_delta = float(prof["delta"]) if use_prof else float(delta)
+        eff_eta = float(prof["eta"]) if use_prof else float(eta)
+        eff_sched = str(prof["schedule_mode"]) if use_prof else str(schedule_mode)
+        eff_steps = int(steps_override) if int(steps_override) > 0 else int(prof.get("steps", 8))
+        eff_solver = str(prof["ode_solver"]) if use_prof else str(ode_solver)
+        eff_ge_g = float(prof["ge_gamma"]) if use_prof else float(ge_gamma)
+        eff_ge_end = float(prof["ge_gamma_end"]) if use_prof else float(ge_gamma_end)
+        eff_er_n = float(prof["er_sde_noise"]) if use_prof else float(er_sde_noise)
+        eff_er_end = float(prof["er_sde_noise_end"]) if use_prof else float(er_sde_noise_end)
+        eff_er_st = int(prof["er_sde_max_stage"]) if use_prof else int(er_sde_max_stage)
+
+        # 1. Apply BlockSparseAttention (VSA / Spark-Attn / Sol-Attn) cleanly when requested
+        m_work = model
+        has_vsa_weights = _detect_fasth3_vsa_weights(model)
+        if eff_sparse == "vsa" and not has_vsa_weights:
+            if debug_log:
+                print("[C2S Pipeline] Checkpoint has no VSA to_gate_compress weights — switching sparse_method 'vsa' -> 'spark-attn'.", flush=True)
+            eff_sparse = "spark-attn"
+
+        if eff_sparse in ("vsa", "spark-attn", "sol-attn"):
+            try:
+                from comfy_extras.nodes_sparse_attention import apply_block_sparse_attention
+                m_work = apply_block_sparse_attention(
+                    m_work,
+                    tau=1.3,
+                    topk_ratio=0.0 if eff_sparse == "sol-attn" else eff_keep / 100.0,
+                    vsa=(eff_sparse == "vsa"),
+                    spark_attn=(eff_sparse == "spark-attn"),
+                    start_percent=float(sparse_start_percent),
+                    end_percent=float(sparse_end_percent),
+                    min_tokens=12288,
+                    dense_blocks={0},
+                    sink_conditioning="exact_kv_and_rows",
+                    extra_tokens=0 if eff_sparse in ("vsa", "spark-attn") else 256,
+                    verbose=False,
+                )
+            except Exception as exc:
+                if debug_log:
+                    print(f"[C2S Pipeline] WARNING: Could not apply {eff_sparse} ({exc}); continuing with incoming model.", flush=True)
+
+        # 2. Build C2SConfig with fitted MiniMax H3 spectrum
+        sp_spec = SPECTRUM_PRESETS["Video (MiniMax H3 / FastH3)"]
+        c2s_cfg = C2SConfig(
+            A_sp=float(sp_spec["A_sp"]),
+            beta_sp=float(sp_spec["beta_sp"]),
+            A_tm=float(sp_spec["A_tm"]),
+            beta_tm=float(sp_spec["beta_tm"]),
+            delta=eff_delta,
+            eta=eff_eta,
+            min_spatial_scale=eff_min_sp,
+            min_temporal_scale=1.0,
+            stage_mode="continuous",
+            enable_coarse=eff_coarse,
+            enable_sparse=True,
+            attention_backend="auto",
+            vsa_mode="auto_defer",
+            use_timestep_alignment=True,
+            spatial_align=2,
+            cond_token_position="prefix",
+            is_minimax_h3=True,
+            debug_log=bool(debug_log),
+        )
+
+        # 3. Patch MODEL with C2S progressive resolution + RoPE alignment
+        (patched_model,) = C2SModelPatcher().patch_model(m_work, c2s_cfg)
+
+        # 4. Build exact PDD-32 / Flow SIGMAS from patched model
+        (sigmas,) = C2SPDD32SchedulerNode().get_sigmas(
+            model=patched_model,
+            schedule_mode=eff_sched,
+            steps=eff_steps,
+            denoise=float(denoise),
+        )
+
+        # 5. Build C2S SAMPLER with calibrated solver & late-step tapers
+        (sampler,) = C2SSamplerNode().get_sampler(
+            c2s_config=c2s_cfg,
+            ode_solver=eff_solver,
+            er_sde_noise=eff_er_n,
+            er_sde_noise_end=eff_er_end,
+            er_sde_max_stage=eff_er_st,
+            ge_gamma=eff_ge_g,
+            ge_gamma_end=eff_ge_end,
+        )
+
+        if debug_log:
+            extra_s = (
+                f"ge={eff_ge_g:.2f}->{eff_ge_end:.2f}"
+                if eff_solver == "gradient_estimation"
+                else (f"er={eff_er_n:.2f}->{eff_er_end:.2f}(s{eff_er_st})" if eff_solver == "er_sde" else "")
+            )
+            print(
+                f"[C2S Pipeline] Profile='{active_profile}' | sparse={eff_sparse}({eff_keep:.0f}%) | "
+                f"coarse={eff_coarse}(floor={eff_min_sp:.2f}, delta={eff_delta:g}) | "
+                f"sched={eff_sched}({eff_steps}st) | solver={eff_solver} {extra_s}".rstrip(),
+                flush=True,
+            )
+
+        return (patched_model, sigmas, sampler, c2s_cfg)
+
+
+class C2SStressPromptSuite:
+    DESCRIPTION = (
+        "Audiovisual Stress-Test Prompt Loader for MiniMax H3 / FastH3 presets. "
+        "Ships 10 calibrated multi-person, multi-cut, fast/slow-motion, camera-move, fire/rain/lightning VFX, "
+        "and layered foley/dialogue/music prompts in `prompts/` (one per C2S FastH3 Pipeline profile). "
+        "Drop additional `.txt`, `.md`, or `.json` prompts into `prompts/` or point `custom_folder` to any "
+        "directory on disk — no restart required. Wire `recommended_profile` -> `C2SFastH3Pipeline.profile_override` "
+        "and `filename_prefix` -> `C2SH3DeRopeSave` to benchmark all presets cleanly."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        shipped = list_prompt_files(DEFAULT_PROMPTS_DIR)
+        choices = ["Cycle by prompt_index"] + shipped
+        default_choice = (
+            "02_cinema_action_parkour_fire_vault.txt"
+            if "02_cinema_action_parkour_fire_vault.txt" in shipped
+            else (shipped[0] if shipped else "Cycle by prompt_index")
+        )
+        return {
+            "required": {
+                "prompt_select": (
+                    choices,
+                    {
+                        "default": default_choice,
+                        "tooltip": (
+                            "Pick one of the 10 shipped preset stress-test prompts directly, or select "
+                            "'Cycle by prompt_index' to iterate through `prompts/` (or `custom_folder`) by index."
+                        ),
+                    },
+                ),
+                "custom_folder": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": (
+                            "Optional folder path containing additional `.txt`, `.md`, or `.json` prompts "
+                            "(loaded dynamically by `prompt_index` without restarting ComfyUI). Leave blank to use the shipped `prompts/` folder."
+                        ),
+                    },
+                ),
+                "prompt_index": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 9999,
+                        "step": 1,
+                        "control_after_generate": False,
+                        "tooltip": (
+                            "0-based index used when `prompt_select` is 'Cycle by prompt_index' or when `custom_folder` "
+                            "is set (wraps modulo total prompts in the folder)."
+                        ),
+                    },
+                ),
+            },
+            "optional": {
+                "override_seed": (
+                    "INT",
+                    {
+                        "default": -1,
+                        "min": -1,
+                        "max": 0xFFFFFFFFFFFFFFFF,
+                        "control_after_generate": False,
+                        "advanced": True,
+                        "tooltip": "-1 = use the prompt file's calibrated fixed benchmark seed; >= 0 = override with a custom seed.",
+                    },
+                ),
+            },
+        }
+
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        prompt_select: str,
+        custom_folder: str = "",
+        prompt_index: int = 0,
+        override_seed: int = -1,
+    ):
+        import os
+        folder = os.path.abspath(os.path.expanduser(custom_folder.strip())) if (custom_folder and custom_folder.strip()) else DEFAULT_PROMPTS_DIR
+        files = list_prompt_files(folder)
+        sig = []
+        for fn in files:
+            fp = os.path.join(folder, fn)
+            try:
+                st = os.stat(fp)
+                sig.append((fn, int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                pass
+        return f"{prompt_select}|{folder}|{prompt_index}|{override_seed}|{sig}"
+
+    RETURN_TYPES = ("STRING", "STRING", "STRING", "INT", "FLOAT", "STRING")
+    RETURN_NAMES = ("prompt", "recommended_profile", "filename_prefix", "seed", "duration_sec", "info")
+    OUTPUT_TOOLTIPS = (
+        "Full audiovisual MiniMax H3 stress-test prompt -> wire into MiniMaxH3ReferenceToVideo / CLIPTextEncode.",
+        "Matched C2S FastH3 Pipeline profile name -> wire into C2SFastH3Pipeline.profile_override.",
+        "Clean output filename prefix -> wire into C2SH3DeRopeSave / C2SFastH3VAEDecodeSave.",
+        "Calibrated fixed benchmark seed -> wire into RandomNoise (if converted to input).",
+        "Recommended clip duration in seconds (10.0s, 15.0s, etc.) -> wire into frame-count math.",
+        "Summary of the loaded prompt file, index, matched preset, and tested stress axes.",
+    )
+    FUNCTION = "load_prompt"
+    CATEGORY = "sampling/C2S Diffusion"
+
+    def load_prompt(
+        self,
+        prompt_select: str,
+        custom_folder: str = "",
+        prompt_index: int = 0,
+        override_seed: int = -1,
+    ):
+        prompt, rec_profile, prefix, seed, dur, info = resolve_stress_prompt(
+            prompt_select=prompt_select,
+            custom_folder=custom_folder,
+            prompt_index=prompt_index,
+            override_seed=override_seed,
+            valid_profiles=list(PIPELINE_PROFILES.keys()),
+        )
+        print(f"[C2S Stress Prompts] {info}", flush=True)
+        return (prompt, rec_profile, prefix, seed, dur, info)
+
+
 NODE_CLASS_MAPPINGS = {
+    "C2SFastH3Pipeline": C2SFastH3Pipeline,
+    "C2SStressPromptSuite": C2SStressPromptSuite,
     "C2SConfigNode": C2SConfigNode,
     "C2SModelPatcher": C2SModelPatcher,
     "C2SSamplerNode": C2SSamplerNode,
@@ -1818,6 +2533,8 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "C2SFastH3Pipeline": "C2S FastH3 Pipeline (All-in-One)",
+    "C2SStressPromptSuite": "C2S Stress Test Prompt Suite",
     "C2SConfigNode": "C2S Schedule Config",
     "C2SModelPatcher": "C2S Apply Sparse Attention (Model)",
     "C2SSamplerNode": "C2S Progressive Sampler",

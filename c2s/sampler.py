@@ -576,6 +576,7 @@ def sample_c2s(
     er_sde_noise_end: float = -1.0,
     er_sde_max_stage: int = 2,
     ge_gamma: float = 2.0,
+    ge_gamma_end: float = -1.0,
 ) -> Any:
     """
     ComfyUI-compatible C2S progressive-resolution flow-matching sampler.
@@ -849,8 +850,15 @@ def sample_c2s(
                 old_denoised = denoised
                 old_sigma = sigma_val
             elif ode_solver == "gradient_estimation":
+                if ge_gamma_end >= 0.0:
+                    # Step 0 has old_d=None (pure Euler init); taper across active steps [1 .. num_steps-2]
+                    denom = max(1, num_steps - 3)
+                    frac = min(1.0, max(0, i - 1) / float(denom))
+                    gamma_cur = float(ge_gamma) + (float(ge_gamma_end) - float(ge_gamma)) * frac
+                else:
+                    gamma_cur = float(ge_gamma)
                 x_cur, old_d = _gradient_estimation_step(
-                    x_cur, denoised, sigma_val, sigma_next_val, old_d, ge_gamma=ge_gamma
+                    x_cur, denoised, sigma_val, sigma_next_val, old_d, ge_gamma=gamma_cur
                 )
             elif ode_solver == "er_sde":
                 er_stage_steps += 1

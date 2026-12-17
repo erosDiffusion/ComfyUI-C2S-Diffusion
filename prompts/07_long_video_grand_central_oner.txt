@@ -1,0 +1,6 @@
+# profile: Long Video — 15-30s Memory & Seam Guard (8 steps)
+# seed: 700282278318267
+# duration_sec: 15.0
+# stress_axes: Long 15s continuous Steadicam oner, 6+ people, light shafts, birds, indoor-to-outdoor lighting transition, evolving multi-layer soundscape
+
+Continuous unbroken 15-second Steadicam oner filmed on 35mm wide-angle cinema glass, 24fps. Starting inside a towering sunlit marble train concourse, the camera glides smoothly forward through dramatic diagonal volumetric light shafts as six distinct commuters in wool coats, business suits, and colorful scarves cross smoothly past wooden benches and a brass departures board. At 5 seconds, a street performer drops a folded newspaper and four gray pigeons burst upward in crisp wingbeats through the sunbeams while the camera tracks past a coffee kiosk billowing soft steam. At 10 seconds, the camera pushes smoothly through heavy brass-and-glass revolving doors out onto a cool overcast city sidewalk where gentle rain begins to fall, neon marquee lights reflecting on wet granite while a saxophonist plays under a stone arch. Audio: continuous evolving soundscape transitioning seamlessly from echoing marble footsteps, distant train PA chime, and flapping pigeon wings indoors, through heavy door whoosh into street rain, muffled city traffic, and soulful live tenor saxophone jazz.
