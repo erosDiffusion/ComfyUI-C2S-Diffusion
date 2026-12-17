@@ -1,4 +1,4 @@
-# ComfyUI-C2S-Diffusion (v1.1 — MiniMax H3 / FastH3 Ready)
+# ComfyUI-C2S-Diffusion (v7 — MiniMax H3 / FastH3 Ready)
 
 **Unofficial ComfyUI implementation** of **Coarse-to-Sparse (C2S) Diffusion** —
 *Howard Xiao, Weiwei Wu, Gordon Wetzstein, Stanford University* —
@@ -10,9 +10,19 @@ to **local 3D windows** late in the trajectory, with the whole schedule derived 
 closed form from the model's power spectrum (two hyperparameters: δ, η).
 
 > ⚠️ **Tested on MiniMax H3 / FastH3 only** (FastVideo FastH3 8-Step V2 & OmniRef).
-> The node layer also carries presets for WAN 2.2, FLUX and Ideogram 4 from the
-> paper's model families, but these paths have **not been validated yet** — try
-> them and open an issue.
+> Built and validated on ComfyUI 0.49.0 / PyTorch 2.13 (RTX 5090).
+
+## TL;DR — Porting & MiniMax H3 / ComfyUI 0.49 Adaptations
+
+Porting C2S from the paper's reference setting to live **ComfyUI 0.49 + MiniMax H3 / FastH3** (1080p audio-video, OmniRef, 8-step PDD-32 distillation, VSA) required several non-trivial architectural adaptations:
+
+- **Flat-packed 3D latents (`[B, 1, N]`):** ComfyUI 0.49's `CFGGuider` packs MiniMax H3's `(video, audio)` `NestedTensor` into a flat 3D tensor before sampling. C2S intercepts `latent_shapes` in `OUTER_SAMPLE`, unpacks/re-packs the video stream per coarse step, updates `latent_shapes` consistently across `KSamplerX0Inpaint`, `CFGGuider.conds[*]['model_conds']`, and `c_dict` (element-count-guarded so Context Windows slicing `T` on 15–30s runs stays intact), and upsamples both `denoised` and `x` before preview callbacks (`taeh3`).
+- **Mutation-safe runtime state & zero VRAM leaks (`c2s/state.py`):** ComfyUI's `copy_nested_dicts` recursively clones every `dict`/`list` in `transformer_options`, silently detaching plain-dict state across wrappers. Wrapping runtime state in a lightweight non-dict `C2SRuntimeState` preserves a single shared reference end-to-end, while a `try ... finally` block in `sample_c2s` releases all per-run cached layouts/tensors immediately on completion or interrupt (verified **0 bytes** VRAM growth across 5 consecutive CUDA runs; global DCT/Flex caches are strictly LRU-bounded).
+- **Orthonormal DCT-II instead of periodic FFT (`c2s/spectral_ops.py`):** Periodic `fftn` introduces a `-8 px` half-pixel spatial shift and wrap-around Gibbs border ringing (`0.985`), plus even-size Nyquist asymmetry. Replacing it with cached Orthonormal DCT-II applied **only along dimensions that change** cuts shift to `< 0.0001 px`, lowers border ringing **145×** (`0.00678`), eliminates temporal leakage (`0.0` when `T` is locked), and preserves unit noise variance (`std ≈ 1.001`).
+- **Center-aligned MiniMax H3 coarse RoPE (`_build_aligned_h3_coarse_layout`):** MiniMax H3's default `endpoint=False` axis mapping (`arange(n)/n`) shifts a 0.5× coarse grid by **`+16 px`** relative to full-res `ref_img` and late steps, causing wavy static-background ghosts. Rebuilding the coarse `PackedLayout` with center-aligned coordinates `u_i = (i + 0.5)/n_cur - 0.5/n_full` reduces RoPE spatial drift to **`8.9e-15`**.
+- **Distilled PDD-32 head & audio-stream timestep alignment:** When spectral noise expansion shifts `sigma` upward (`use_timestep_alignment=True`), C2S injects the exact `[sigma_model, sigma_next]` pair into `sample_sigmas` so MiniMax H3's 32-head PDD `FinalLayer` integrates the true interval instead of snapping to the prior sigma, re-noises the unexpanded stereo audio stream via `align_flow_stream_timestep` to stay on the flow-matching marginal, and spectrally downsamples `fl2va` keyframes with amplitude preservation.
+- **FastH3-VSA coexistence & compiled sparse kernels (`c2s/sparse_attention.py`):** Reads ComfyUI's `minimax_h3_layout` directly (skipping `TokenRefiner`, keeping text/ref/keyframe/audio prefix tokens and block 0 100% dense). Defaults to `vsa_mode="auto_defer"` to preserve FastH3's trained VSA `to_gate_compress` layers while stacking C2S progressive resolution on top (**1.53×–2.00×** faster at 1080p: ~52–65s vs 102.5s baseline on RTX 5090). For dense-trained models, C2S supports **ComfyUI Spark-Attn** (`comfy_kitchen.sol_attn`), **spatially-tiled `torch.flex_attention` 3D** (device-tensor window params for zero Triton recompilation, ~1.5× faster than dense SDPA), NATTEN NA3D, FlashAttention, and chunked SDPA.
+- **Empirically fitted H3 spectrum & preset-first UI:** Uses a power law fitted directly on MiniMax H3 latents (`A_sp=48.016, beta_sp=2.421, A_tm=1.111, beta_tm=0.059`, locking `min_temporal_scale=1.0` for the white temporal spectrum & `17k+5` audio-synced grid). `C2S Schedule Config` exposes only the `preset` dropdown (`Quality`, `Balanced`, `Fast`, `Ultra-Clean`, `FastH3 V2`, `MiniMax H3 Base`, `Custom`) by default and tucks all 18 tuning knobs (including `use_preset_hyperparams`) into ComfyUI's collapsible **Advanced** drawer.
 
 ## Example output
 
